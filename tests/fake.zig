@@ -1,5 +1,5 @@
 //! Fake pass-cli and gpg. The name it is started under picks the role, and its answers come from
-//! world.json in its own folder, because the real program gives its children a minimal environment.
+//! world.json in the only folder that role can reach: the session folder or the GnuPG home.
 const std = @import("std");
 const Io = std.Io;
 
@@ -34,16 +34,20 @@ pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(arena);
-    // The path it was started with. Asking the system instead can return another hard link to this file.
+    // The path it was started with. Asking the system instead returns the file that the link points to.
     const self = args[0];
-    var dir = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(self).?, .{});
+    const is_gpg = std.mem.eql(u8, std.fs.path.basename(self), "gpg");
+    const home = init.environ_map.get(if (is_gpg) "GNUPGHOME" else "PROTON_PASS_SESSION_DIR") orelse return 9;
+    var dir = try Io.Dir.openDirAbsolute(io, home, .{});
     defer dir.close(io);
+    if (is_gpg and std.mem.eql(u8, args[args.len - 1], "--list-keys")) return 0; // runs unconfined, see gpg.prepare
+    if (!confined(is_gpg)) return 9;
     const world = try std.json.parseFromSliceLeaky(World, arena, try dir.readFileAlloc(io, "world.json", arena, .unlimited), .{});
 
     var buffer: [4096]u8 = undefined;
     var stdout: Io.File.Writer = .initStreaming(.stdout(), io, &buffer);
     const out = &stdout.interface;
-    const code = if (std.mem.eql(u8, std.fs.path.basename(self), "gpg"))
+    const code = if (is_gpg)
         try gpg(arena, io, world, args[1..], out)
     else
         try passCli(arena, io, dir, world, init.environ_map, args[1..], out);
@@ -53,20 +57,27 @@ pub fn main(init: std.process.Init) !u8 {
     return code;
 }
 
+/// Refuse to work outside the sandbox meant for this role, so that every scenario checks it.
+fn confined(is_gpg: bool) bool {
+    if (@import("builtin").os.tag != .linux) return true;
+    const linux = std.os.linux;
+    const filtered = linux.prctl(@backingInt(linux.PR.GET_SECCOMP), 0, 0, 0, 0) == linux.SECCOMP.MODE.FILTER;
+    const internet = linux.errno(linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0)) == .SUCCESS;
+    return filtered and internet != is_gpg;
+}
+
 fn passCli(arena: std.mem.Allocator, io: Io, dir: Io.Dir, world: World, env: *std.process.Environ.Map, args: []const []const u8, out: *Io.Writer) !u8 {
     const log = try dir.createFile(io, try std.mem.join(arena, "-", &.{ "call", args[0], if (args.len > 1) args[1] else "", &std.fmt.hex(random(io)) }), .{});
     log.close(io);
     if (world.offline) return 1;
-    var session = try Io.Dir.openDirAbsolute(io, env.get("PROTON_PASS_SESSION_DIR") orelse return 9, .{});
-    defer session.close(io);
     if (std.mem.eql(u8, args[0], "login")) {
         if (!std.mem.eql(u8, env.get("PROTON_PASS_PERSONAL_ACCESS_TOKEN") orelse "", token)) return 1;
-        try session.writeFile(io, .{ .sub_path = "session", .data = "" });
+        try dir.writeFile(io, .{ .sub_path = "session", .data = "" });
         return 0;
     }
     // Only the login may see the token.
     if (env.contains("PROTON_PASS_PERSONAL_ACCESS_TOKEN")) return 9;
-    session.access(io, "session", .{}) catch return 1;
+    dir.access(io, "session", .{}) catch return 1;
 
     var json: std.json.Stringify = .{ .writer = out };
     const share = option(args, "--share-id") orelse return 9;

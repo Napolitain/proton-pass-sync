@@ -7,7 +7,9 @@ const cache_file = @import("cache.zig");
 const config = @import("config.zig");
 const gpg = @import("gpg.zig");
 const names = @import("names.zig");
+const launcher = @import("launcher.zig");
 const proton = @import("proton.zig");
+const sandbox = @import("sandbox.zig");
 const Store = @import("store.zig").Store;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -16,6 +18,8 @@ pub const Options = struct {
     self_exe: []const u8,
     /// Accept that many entries disappeared from Proton.
     allow_deletions: bool = false,
+    /// Confine this process for good once the folders exist.
+    confine: bool = false,
 };
 
 pub const Problem = struct {
@@ -32,6 +36,8 @@ pub const Report = struct {
     /// Files kept because too many entries disappeared at once.
     deletions_blocked: usize = 0,
     problems: []const Problem = &.{},
+    /// Set when confinement was asked for.
+    protection: ?sandbox.Status = null,
 
     pub fn healthy(report: Report) bool {
         return report.problems.len == 0 and report.deletions_blocked == 0;
@@ -195,7 +201,7 @@ const Cycle = struct {
 
     fn writeOne(c: *Cycle, field: Wanted) !cache_file.Entry {
         const recipients = try c.store.recipients(c.arena, field.path);
-        const ciphertext = try gpg.encrypt(c.arena, c.io, c.settings, recipients.keys, field.value);
+        const ciphertext = try gpg.encrypt(c.arena, c.io, c.client.self_exe, c.settings, recipients.keys, field.value);
         const stamp = try c.store.write(field.path, ciphertext);
         return .{ .path = field.path, .stamp = stamp, .recipients = recipients.hash };
     }
@@ -264,6 +270,9 @@ pub fn run(arena: Allocator, io: Io, settings: config.Settings, options: Options
 
     const store: Store = try .open(io, settings.store, settings.folder);
     defer store.close();
+    try gpg.prepare(arena, io, settings);
+    // Everything after this point deals with data from outside.
+    const protection = if (options.confine) sandbox.enter(try policy(arena, settings, options.self_exe)) else null;
     const old = try cache_file.load(arena, io, state);
     var cycle: Cycle = .{
         .arena = arena,
@@ -277,10 +286,10 @@ pub fn run(arena: Allocator, io: Io, settings: config.Settings, options: Options
     const before = (try store.list(arena)).entries.len;
 
     try cycle.listVaults();
-    if (cycle.vaults_failed == settings.vaults.len) return .{ .problems = cycle.problems.items };
+    if (cycle.vaults_failed == settings.vaults.len) return .{ .problems = cycle.problems.items, .protection = protection };
     try cycle.fetch();
     try cycle.skipCollisions();
-    var report: Report = .{ .items = cycle.work.items.len };
+    var report: Report = .{ .items = cycle.work.items.len, .protection = protection };
     const items = try cycle.writeAll(&report);
     try cycle.deleteExtra(before, items, options.allow_deletions, &report);
     report.problems = cycle.problems.items;
@@ -292,6 +301,20 @@ pub fn run(arena: Allocator, io: Io, settings: config.Settings, options: Options
         .items = items,
     });
     return report;
+}
+
+/// What this process and all its helpers together may reach. Each helper then gets less.
+fn policy(arena: Allocator, settings: config.Settings, self_exe: []const u8) !sandbox.Policy {
+    const mirror = try std.fs.path.join(arena, &.{ settings.store, settings.folder });
+    const own = [_][]const u8{ settings.store, settings.gnupg_home, settings.token_file orelse "/dev/null" };
+    return .{
+        .execute = try std.mem.concat(arena, []const u8, &.{ &sandbox.system_programs, &.{ settings.pass_cli, settings.gpg, self_exe } }),
+        .read = try std.mem.concat(arena, []const u8, &.{ &sandbox.system_settings, &own }),
+        .write = try arena.dupe([]const u8, &.{ settings.state_dir, mirror }),
+        .sockets = try std.mem.concat(arena, []const u8, &.{ &sandbox.resolver_sockets, try launcher.gnupgSockets(arena, settings.gnupg_home) }),
+        .internet = true,
+        .calls = .internet,
+    };
 }
 
 test inFolder {

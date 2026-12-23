@@ -40,7 +40,7 @@ pub const Settings = struct {
     token_file: ?[]const u8,
     interval_seconds: u32,
     home: []const u8,
-    gnupg_home: ?[]const u8,
+    gnupg_home: []const u8,
 };
 
 pub fn parse(arena: Allocator, json: []const u8, env: Environment) !Settings {
@@ -67,14 +67,14 @@ pub fn parse(arena: Allocator, json: []const u8, env: Environment) !Settings {
             null,
         .interval_seconds = file.interval_seconds,
         .home = env.home,
-        .gnupg_home = env.gnupg_home,
+        .gnupg_home = env.gnupg_home orelse try std.fs.path.join(arena, &.{ env.home, ".gnupg" }),
     };
     try validate(settings);
     return settings;
 }
 
 fn validate(settings: Settings) !void {
-    for ([_]?[]const u8{ settings.pass_cli, settings.gpg, settings.store, settings.state_dir, settings.token_file }) |path| {
+    for ([_]?[]const u8{ settings.pass_cli, settings.gpg, settings.store, settings.state_dir, settings.token_file, settings.gnupg_home }) |path| {
         if (path) |p| if (!std.fs.path.isAbsolute(p)) return error.PathMustBeAbsolute;
     }
     names.check(settings.folder) catch return error.InvalidFolder;
@@ -100,6 +100,7 @@ test "defaults" {
     try std.testing.expectEqualStrings("/home/fake/.password-store", s.store);
     try std.testing.expectEqualStrings("proton", s.folder);
     try std.testing.expectEqualStrings("/home/fake/.local/state/proton-pass-sync", s.state_dir);
+    try std.testing.expectEqualStrings("/home/fake/.gnupg", s.gnupg_home);
     try std.testing.expectEqual(null, s.token_file);
     try std.testing.expectEqual(900, s.interval_seconds);
     const systemd = try parse(arena.allocator(), json, .{ .home = "/h", .state_home = "/state", .credentials = "/run/cred" });

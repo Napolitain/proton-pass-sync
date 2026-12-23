@@ -49,11 +49,14 @@ pub const Client = struct {
 
     fn call(client: *Client, args: []const []const u8, token: ?[]const u8) ![]const u8 {
         const arena = client.arena;
-        const argv = try std.mem.concat(arena, []const u8, &.{ &.{client.settings.pass_cli}, args });
+        const session = try std.fs.path.join(arena, &.{ client.settings.state_dir, "session" });
+        const launch = [_][]const u8{ client.self_exe, "__exec", "internet", session, client.settings.pass_cli };
+        const argv = try std.mem.concat(arena, []const u8, &.{ &launch, args });
         var env: std.ArrayList([2][]const u8) = .empty;
         try env.appendSlice(arena, &.{
-            .{ "HOME", client.settings.home },
-            .{ "PROTON_PASS_SESSION_DIR", try std.fs.path.join(arena, &.{ client.settings.state_dir, "session" }) },
+            // The only folder it can write to.
+            .{ "HOME", session },
+            .{ "PROTON_PASS_SESSION_DIR", session },
             .{ "PROTON_PASS_KEY_PROVIDER", "fs" },
             .{ "PROTON_PASS_NO_UPDATE_CHECK", "1" },
             .{ "PROTON_PASS_DISABLE_TELEMETRY", "1" },

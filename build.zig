@@ -27,6 +27,13 @@ pub fn build(b: *std.Build) void {
         .name = "fake",
         .root_module = b.createModule(.{ .root_source_file = b.path("tests/fake.zig"), .target = target, .optimize = optimize }),
     });
+
+    // Tries forbidden things from inside the sandbox.
+    const probe = b.addExecutable(.{
+        .name = "probe",
+        .root_module = b.createModule(.{ .root_source_file = b.path("tests/probe.zig"), .target = target, .optimize = optimize }),
+    });
+
     const mutation = b.createModule(.{ .root_source_file = b.path("tools/mutation.zig"), .target = b.graph.host });
 
     const check_step = b.step("check", "Compile the program and tests without running them");
@@ -54,11 +61,13 @@ pub fn build(b: *std.Build) void {
         .{ "crash_first_sync", "tests/crash.zig", true },
         .{ "random", "tests/random.zig", false },
         .{ "real_tools", "tests/real_tools.zig", false },
+        .{ "escape", "tests/escape.zig", false },
     }) |suite| {
         const name, const file, const crash_first_sync = suite;
         const options = b.addOptions();
         options.addOptionPath("exe", exe.getEmittedBin());
         options.addOptionPath("fake", fake.getEmittedBin());
+        options.addOptionPath("probe", probe.getEmittedBin());
         options.addOption(bool, "crash_first_sync", crash_first_sync);
         const tests = b.addTest(.{
             .name = name,
@@ -78,7 +87,8 @@ pub fn build(b: *std.Build) void {
         // These start programs and use the PATH, which the build system cannot track.
         run_tests.has_side_effects = true;
         test_step.dependOn(&run_tests.step);
-        addCoverage(b, merge, tests);
+        // kcov also follows the background services of the real gpg, and fails with their exit code.
+        if (!std.mem.eql(u8, name, "real_tools")) addCoverage(b, merge, tests);
     }
 
     const coverage_check = b.addRunArtifact(tool(b, "coverage_check"));

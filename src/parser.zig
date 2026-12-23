@@ -2,6 +2,7 @@
 //! because it is the only code that interprets data coming from outside.
 const std = @import("std");
 const frames = @import("frames.zig");
+const sandbox = @import("sandbox.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Mode = enum { list, item };
@@ -77,6 +78,8 @@ fn textValue(content: std.json.Value) ?[]const u8 {
 
 /// Entry point of the parser process.
 pub fn run(arena: Allocator, io: std.Io, mode: Mode, limit: std.Io.Limit) !void {
+    // From here on this process can only use memory and its open pipes.
+    _ = sandbox.enter(.{ .calls = .compute });
     var in: std.Io.File.Reader = .initStreaming(.stdin(), io, &.{});
     const json = try in.interface.allocRemaining(arena, limit);
     var buffer: [4096]u8 = undefined;

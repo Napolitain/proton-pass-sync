@@ -4,7 +4,9 @@ const builtin = @import("builtin");
 const cache_file = @import("cache.zig");
 const child = @import("child.zig");
 const config = @import("config.zig");
+const launcher = @import("launcher.zig");
 const memory = @import("memory.zig");
+const sandbox = @import("sandbox.zig");
 const parser = @import("parser.zig");
 const sync = @import("sync.zig");
 const Io = std.Io;
@@ -24,7 +26,10 @@ const usage =
 
 const stale_after = 24 * 60 * 60;
 
-const Command = union(enum) { run, sync: struct { allow_deletions: bool }, status, help, parse: parser.Mode };
+const Command = union(enum) { run, sync: struct { allow_deletions: bool }, status, help, parse: parser.Mode, exec: Exec };
+
+/// Internal: see launcher.zig.
+const Exec = struct { role: launcher.Role, folder: []const u8, argv: []const []const u8 };
 const Arguments = struct { config: ?[]const u8 = null, command: Command };
 
 fn parseArguments(args: []const []const u8) error{Usage}!Arguments {
@@ -41,6 +46,11 @@ fn parseArguments(args: []const []const u8) error{Usage}!Arguments {
         if (std.mem.eql(u8, name, "__parse") and options.len == 1) {
             break :command .{ .parse = std.meta.stringToEnum(parser.Mode, options[0]) orelse return error.Usage };
         }
+        if (std.mem.eql(u8, name, "__exec") and options.len >= 3) break :command .{ .exec = .{
+            .role = std.meta.stringToEnum(launcher.Role, options[0]) orelse return error.Usage,
+            .folder = options[1],
+            .argv = options[2..],
+        } };
         if (std.mem.eql(u8, name, "sync")) {
             if (options.len == 0) break :command .{ .sync = .{ .allow_deletions = false } };
             if (options.len == 1 and std.mem.eql(u8, options[0], "--allow-deletions")) break :command .{ .sync = .{ .allow_deletions = true } };
@@ -87,6 +97,7 @@ fn execute(init: std.process.Init, arguments: Arguments, log: *Io.Writer) !u8 {
             try parser.run(arena.allocator(), io, mode, .limited(child.max_output));
             return 0;
         },
+        .exec => |e| try launcher.exec(init.arena.allocator(), io, e.role, e.folder, e.argv),
         else => {},
     }
     const arena = init.arena.allocator();
@@ -95,23 +106,22 @@ fn execute(init: std.process.Init, arguments: Arguments, log: *Io.Writer) !u8 {
         .status => return status(arena, io, settings, log),
         .sync => |options| {
             const self_exe = try std.process.executablePathAlloc(io, arena);
-            return @intFromBool(!try cycle(io, settings, .{ .self_exe = self_exe, .allow_deletions = options.allow_deletions }, log));
+            return @intFromBool(!try cycle(io, settings, .{ .self_exe = self_exe, .allow_deletions = options.allow_deletions, .confine = true }, log));
         },
         .run => {
+            // Each cycle is a new process: secrets disappear with it, and it confines itself to the
+            // folders as they are now. This one never sees any data.
             const self_exe = try std.process.executablePathAlloc(io, arena);
+            const once: []const []const u8 = if (arguments.config) |path| &.{ self_exe, "--config", path, "sync" } else &.{ self_exe, "sync" };
             var failures: u5 = 0;
             while (true) {
-                const ok = cycle(io, settings, .{ .self_exe = self_exe }, log) catch |err| failed: {
-                    try log.print("error: {s}\n", .{explain(err)});
-                    break :failed false;
-                };
-                failures = if (ok) 0 else failures +| 1;
-                try log.flush();
+                var process = try std.process.spawn(io, .{ .argv = once, .stdin = .ignore, .stdout = .ignore });
+                failures = if ((try process.wait(io)).success()) 0 else failures +| 1;
                 // The boot clock keeps counting during sleep, so a laptop syncs soon after waking up.
                 try io.sleep(.fromSeconds(delay(settings.interval_seconds, failures)), .boot);
             }
         },
-        .help, .parse => unreachable,
+        .help, .parse, .exec => unreachable,
     }
 }
 
@@ -132,6 +142,7 @@ fn cycle(io: Io, settings: config.Settings, options: sync.Options, log: *Io.Writ
 }
 
 fn describe(report: sync.Report, log: *Io.Writer) !void {
+    if (report.protection) |protection| try log.print("sandbox: {f}\n", .{protection});
     for (report.problems) |problem| {
         try log.print("skipped {t} {s}: {s}\n", .{ problem.kind, problem.id, explain(problem.reason) });
     }
@@ -154,6 +165,7 @@ fn status(arena: Allocator, io: Io, settings: config.Settings, log: *Io.Writer) 
     };
     defer state.close(io);
     const cache = try cache_file.load(arena, io, state) orelse cache_file.Cache{};
+    try log.print("sandbox: {f}\n", .{sandbox.available()});
     return describeStatus(cache, Io.Timestamp.now(io, .real).toSeconds(), log);
 }
 

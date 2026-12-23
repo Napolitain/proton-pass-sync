@@ -20,9 +20,12 @@ pub const Harness = struct {
         const a = h.arena.allocator();
         h.root = try h.tmp.dir.realPathFileAlloc(T.io, ".", a);
         for ([_][]const u8{ "bin", "store" }) |dir| try h.tmp.dir.createDir(T.io, dir, .default_dir);
+        for ([_][]const u8{ "state", "state/session", "gnupg" }) |dir| try h.tmp.dir.createDir(T.io, dir, .fromMode(0o700));
+        const target = try Io.Dir.cwd().realPathFileAlloc(T.io, options.fake, a);
         for ([_][]const u8{ "bin/pass-cli", "bin/gpg" }) |to| {
             // Not a copy: macOS checks every new executable file before its first run, which is slow.
-            try Io.Dir.cwd().hardLink(options.fake, h.tmp.dir, to, T.io, .{});
+            // Not a hard link: macOS sometimes kills a program while links to it come and go.
+            try h.tmp.dir.symLink(T.io, target, to, .{});
         }
         try h.write("store/.gpg-id", "alice\n");
         try h.write("token", fake.token ++ "\n");
@@ -36,7 +39,7 @@ pub const Harness = struct {
             .token_file = try h.path("token"),
             .interval_seconds = 900,
             .home = h.root,
-            .gnupg_home = null,
+            .gnupg_home = try h.path("gnupg"),
         };
         try h.set(.{});
     }
@@ -55,7 +58,9 @@ pub const Harness = struct {
     }
 
     pub fn set(h: *Harness, world: World) !void {
-        try h.write("bin/world.json", try std.json.Stringify.valueAlloc(h.arena.allocator(), world, .{}));
+        const json = try std.json.Stringify.valueAlloc(h.arena.allocator(), world, .{});
+        try h.write("state/session/world.json", json);
+        try h.write("gnupg/world.json", json);
     }
 
     pub fn syncWith(h: *Harness, io: Io, allow_deletions: bool) !lib.sync.Report {
@@ -123,7 +128,7 @@ pub const Harness = struct {
     /// How often the fake pass-cli was called with this command since the last time this was asked.
     pub fn calls(h: *Harness, command: []const u8) !usize {
         const a = h.arena.allocator();
-        var dir = try h.tmp.dir.openDir(T.io, "bin", .{ .iterate = true });
+        var dir = try h.tmp.dir.openDir(T.io, "state/session", .{ .iterate = true });
         defer dir.close(T.io);
         const prefix = try std.mem.concat(a, u8, &.{ "call-", command, "-" });
         var found: std.ArrayList([]const u8) = .empty;

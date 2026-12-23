@@ -367,7 +367,11 @@ test "the program itself: exit codes, messages and no secrets" {
         fn program(harn: *Harness, args: []const []const u8, code: u8, message: []const u8) !void {
             const al = harn.arena.allocator();
             const argv = try std.mem.concat(al, []const u8, &.{ &.{ try harn.exe(), "--config", try harn.path("config.json") }, args });
-            const result = try std.process.run(al, T.io, .{ .argv = argv });
+            // Never the home of whoever runs the tests.
+            var env: std.process.Environ.Map = .init(al);
+            try env.put("HOME", harn.root);
+            try env.put("GNUPGHOME", harn.settings.gnupg_home);
+            const result = try std.process.run(al, T.io, .{ .argv = argv, .environ_map = &env });
             errdefer std.debug.print("{s}", .{result.stderr});
             try T.expectEqual(std.process.Child.Term{ .exited = code }, result.term);
             try T.expect(std.mem.indexOf(u8, result.stderr, message) != null);
@@ -377,8 +381,10 @@ test "the program itself: exit codes, messages and no secrets" {
         }
     };
     try Run.program(&h, &.{"status"}, 1, "never synced");
+    try Run.program(&h, &.{"status"}, 1, "sandbox: ");
     try h.set(.{ .items = &.{ item("1", "title-a", "value-a"), item("2", "title-b", "value-b") } });
     try Run.program(&h, &.{"sync"}, 0, "written: 2");
+    if (@import("builtin").os.tag == .linux) try Run.program(&h, &.{"sync"}, 0, "seccomp on");
     try Run.program(&h, &.{"status"}, 0, "entries: 2");
     try h.set(.{});
     try Run.program(&h, &.{"sync"}, 1, "--allow-deletions");
