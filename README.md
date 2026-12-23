@@ -18,6 +18,7 @@ zig build --release            # zig-out/bin/proton-pass-sync
 proton-pass-sync sync          # once
 proton-pass-sync run           # every 15 minutes
 proton-pass-sync status
+proton-pass-sync set-token     # store the Proton token encrypted
 ```
 
 The configuration is `~/.config/proton-pass-sync/config.json`. It never contains the token:
@@ -26,13 +27,13 @@ The configuration is `~/.config/proton-pass-sync/config.json`. It never contains
 {
     "vaults": [{ "share_id": "SHARE_ID" }],
     "pass_cli": "/absolute/path/to/pass-cli",
-    "gpg": "/absolute/path/to/gpg",
-    "token_file": "/absolute/path/to/token"
+    "gpg": "/absolute/path/to/gpg"
 }
 ```
 
-Optional keys: `store`, `folder`, `state_dir`, `interval_seconds`, and `folder` per vault.
-Under systemd, the credential `proton-token` is used when `token_file` is not set.
+Optional keys: `token_file`, `store`, `folder`, `state_dir`, `interval_seconds`, and `folder` per vault.
+When `token_file` is not set, the token comes from the systemd credential `proton-token` on
+Linux and from the Keychain on macOS.
 
 ### Sandbox
 
@@ -57,8 +58,37 @@ unconfined there. It never interprets Proton's raw answers. `gpg` may also write
 certificates. The Keychain is out of reach for all helpers. Started inside another sandbox,
 nothing can be added, and `status` says so.
 
-Not done yet: service files, Nix packaging, and a trial with a real Proton
-account.
+### Installing with Home Manager
+
+The module installs a systemd user service on Linux and a launchd agent on macOS. `pass-cli`
+comes from nixpkgs and gets its own session, separate from yours.
+
+```nix
+{
+  imports = [ inputs.proton-pass-sync.homeManagerModules.daemon ];
+  services.proton-pass-sync = {
+    enable = true;
+    vaults = [ { shareId = "SHARE_ID"; } ]; # metadata, not a secret
+  };
+}
+```
+
+Then store the token once. It is asked for without being shown:
+
+```sh
+proton-pass-sync set-token
+systemctl --user restart proton-pass-sync # Linux only
+```
+
+On Linux it is encrypted with `systemd-creds` (systemd 256 or newer) into
+`~/.config/proton-pass-sync/token.cred`, for this user on this machine. On macOS it goes into
+the Keychain, readable only by this program; macOS asks again after an update. This protects
+the token at rest. On Linux, other unconfined programs of the same user can still ask systemd to
+decrypt it.
+
+Logs: `journalctl --user -u proton-pass-sync`, or `~/Library/Logs/proton-pass-sync.log`.
+
+Not done yet: a trial with a real Proton account.
 
 ## Isolated NixOS system mode
 

@@ -9,6 +9,7 @@ const memory = @import("memory.zig");
 const sandbox = @import("sandbox.zig");
 const parser = @import("parser.zig");
 const sync = @import("sync.zig");
+const token = @import("token.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -21,12 +22,13 @@ const usage =
     \\  run                        keep the mirror up to date
     \\  sync [--allow-deletions]   update it once; the option confirms a large cleanup
     \\  status                     show the last successful sync
+    \\  set-token                  ask for the Proton token and store it encrypted
     \\
 ;
 
 const stale_after = 24 * 60 * 60;
 
-const Command = union(enum) { run, sync: struct { allow_deletions: bool }, status, help, parse: parser.Mode, exec: Exec };
+const Command = union(enum) { run, sync: struct { allow_deletions: bool }, status, set_token, help, parse: parser.Mode, exec: Exec };
 
 /// Internal: see launcher.zig.
 const Exec = struct { role: launcher.Role, folder: []const u8, argv: []const []const u8 };
@@ -59,6 +61,7 @@ fn parseArguments(args: []const []const u8) error{Usage}!Arguments {
         if (options.len != 0) return error.Usage;
         if (std.mem.eql(u8, name, "run")) break :command .run;
         if (std.mem.eql(u8, name, "status")) break :command .status;
+        if (std.mem.eql(u8, name, "set-token")) break :command .set_token;
         if (std.mem.eql(u8, name, "help") or std.mem.eql(u8, name, "--help") or std.mem.eql(u8, name, "-h")) break :command .help;
         return error.Usage;
     };
@@ -98,6 +101,10 @@ fn execute(init: std.process.Init, arguments: Arguments, log: *Io.Writer) !u8 {
             return 0;
         },
         .exec => |e| try launcher.exec(init.arena.allocator(), io, e.role, e.folder, e.argv),
+        .set_token => {
+            const directory = try configDirectory(init.arena.allocator(), init.environ_map);
+            return setToken(io, try std.fs.path.join(init.arena.allocator(), &.{ directory, "token.cred" }), log);
+        },
         else => {},
     }
     const arena = init.arena.allocator();
@@ -121,7 +128,7 @@ fn execute(init: std.process.Init, arguments: Arguments, log: *Io.Writer) !u8 {
                 try io.sleep(.fromSeconds(delay(settings.interval_seconds, failures)), .boot);
             }
         },
-        .help, .parse, .exec => unreachable,
+        .help, .parse, .exec, .set_token => unreachable,
     }
 }
 
@@ -183,12 +190,26 @@ fn describeStatus(cache: cache_file.Cache, now: i64, log: *Io.Writer) !u8 {
     return @intFromBool(age > stale_after or cache.skipped > 0 or cache.deletions_blocked > 0);
 }
 
+fn setToken(io: Io, path: []const u8, log: *Io.Writer) !u8 {
+    var wiping: memory.Wiping = .{ .child = std.heap.page_allocator };
+    var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer arena.deinit();
+    try token.store(arena.allocator(), io, path, try token.ask(arena.allocator(), io, log));
+    if (builtin.os.tag == .macos)
+        try log.writeAll("stored in your Keychain\n")
+    else
+        try log.print("stored in {s}; now run: systemctl --user restart proton-pass-sync\n", .{path});
+    return 0;
+}
+
+fn configDirectory(arena: Allocator, env: *const std.process.Environ.Map) ![]const u8 {
+    if (env.get("XDG_CONFIG_HOME")) |dir| return std.fs.path.join(arena, &.{ dir, "proton-pass-sync" });
+    return std.fs.path.join(arena, &.{ env.get("HOME") orelse return error.HomeNotSet, ".config/proton-pass-sync" });
+}
+
 fn loadSettings(arena: Allocator, io: Io, env: *const std.process.Environ.Map, given: ?[]const u8) !config.Settings {
     const home = env.get("HOME") orelse return error.HomeNotSet;
-    const path = given orelse if (env.get("XDG_CONFIG_HOME")) |dir|
-        try std.fs.path.join(arena, &.{ dir, "proton-pass-sync/config.json" })
-    else
-        try std.fs.path.join(arena, &.{ home, ".config/proton-pass-sync/config.json" });
+    const path = given orelse try std.fs.path.join(arena, &.{ try configDirectory(arena, env), "config.json" });
     const json = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => return error.ConfigNotFound,
         else => return err,
@@ -215,19 +236,21 @@ fn explain(err: anyerror) []const u8 {
         error.ChildFailed => "pass-cli failed; Proton may be unreachable",
         error.ChildTimedOut => "a helper program took too long",
         error.ConfigNotFound => "no configuration file",
+        error.CredentialsFailed => "systemd-creds could not encrypt the token",
         error.DuplicatePath => "another item or field uses the same name",
         error.EncryptionFailed => "gpg could not encrypt; check the keys in .gpg-id",
         error.FolderNotOurs => "the mirror folder exists but was not created by proton-pass-sync",
         error.InvalidConfig => "the configuration is not valid JSON of the expected shape",
         error.InvalidName => "the title, a section or a field name cannot be used as a file name",
         error.ItemNotActive => "the item was moved to the trash during the sync",
+        error.KeychainFailed => "the Keychain refused access",
         error.LoginFailed => "Proton refused the login or is unreachable",
-        error.LoginNeeded => "not logged in, and no token file is configured",
+        error.LoginNeeded => "not logged in, and there is no token; run proton-pass-sync set-token",
         error.MissingConfigKey => "the configuration needs vaults, pass_cli and gpg",
         error.NoRecipients => "no .gpg-id found; run pass init first",
         error.PathMustBeAbsolute => "paths in the configuration must be absolute",
         error.StoreNotFound => "the GNU pass store does not exist; run pass init first",
-        error.TokenUnreadable => "the token file is missing or empty",
+        error.TokenUnreadable => "the token is missing, empty or damaged",
         error.UnexpectedProtonData => "pass-cli returned data in an unknown format",
         error.UnknownConfigKey => "the configuration has an unknown key",
         else => @errorName(err),
@@ -236,6 +259,7 @@ fn explain(err: anyerror) []const u8 {
 
 test parseArguments {
     const T = std.testing;
+    try T.expectEqual(Command.set_token, (try parseArguments(&.{"set-token"})).command);
     try T.expectEqual(Command.run, (try parseArguments(&.{"run"})).command);
     const with_config = try parseArguments(&.{ "--config", "/c", "sync", "--allow-deletions" });
     try T.expectEqualStrings("/c", with_config.config.?);

@@ -4,6 +4,9 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
+    # Zig 0.17.1 and a current pass-cli.
+    nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+
     home-manager = {
       url = "github:nix-community/home-manager/release-26.05";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -14,6 +17,7 @@
     {
       self,
       nixpkgs,
+      nixpkgs-unstable,
       home-manager,
       ...
     }:
@@ -39,6 +43,8 @@
         {
           inherit proton-pass-sync;
           default = proton-pass-sync;
+          daemon = nixpkgs-unstable.legacyPackages.${system}.callPackage ./nix/daemon-package.nix { };
+          pass-cli = nixpkgs-unstable.legacyPackages.${system}.proton-pass-cli;
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           proton-pass-system-provision = import ./nix/provision.nix { inherit pkgs; };
@@ -69,7 +75,18 @@
             package = self.packages.${system}.proton-pass-sync;
           };
         }
+        // {
+          daemon = self.packages.${system}.daemon;
+          daemon-module = import ./nix/tests/daemon-module.nix {
+            inherit home-manager pkgs;
+            module = self.homeManagerModules.daemon;
+          };
+        }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          daemon-service = import ./nix/tests/daemon-service.nix {
+            inherit home-manager pkgs;
+            module = self.homeManagerModules.daemon;
+          };
           system-isolation = import ./nix/tests/system.nix {
             inherit pkgs;
             module = self.nixosModules.default;
@@ -83,6 +100,8 @@
       homeManagerModules = {
         proton-pass-sync = import ./nix/home-manager.nix { inherit self; };
         default = self.homeManagerModules.proton-pass-sync;
+        # The Zig rewrite. Import this one or the one above, not both.
+        daemon = import ./nix/daemon.nix { inherit self; };
       };
     };
 }

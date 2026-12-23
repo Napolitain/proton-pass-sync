@@ -4,6 +4,7 @@ const child = @import("child.zig");
 const config = @import("config.zig");
 const frames = @import("frames.zig");
 const parser = @import("parser.zig");
+const token_store = @import("token.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -37,13 +38,7 @@ pub const Client = struct {
     }
 
     fn login(client: *Client) !void {
-        const path = client.settings.token_file orelse return error.LoginNeeded;
-        const text = Io.Dir.cwd().readFileAlloc(client.io, path, client.arena, .limited(16 << 10)) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
-            else => return error.TokenUnreadable,
-        };
-        const token = std.mem.trim(u8, text, " \t\r\n");
-        if (token.len == 0) return error.TokenUnreadable;
+        const token = try token_store.load(client.arena, client.io, client.settings);
         _ = client.call(&.{"login"}, token) catch |err| return if (err == error.ChildFailed) error.LoginFailed else err;
     }
 
