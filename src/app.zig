@@ -1,0 +1,265 @@
+//! Commands and messages.
+const std = @import("std");
+const builtin = @import("builtin");
+const cache_file = @import("cache.zig");
+const child = @import("child.zig");
+const config = @import("config.zig");
+const memory = @import("memory.zig");
+const parser = @import("parser.zig");
+const sync = @import("sync.zig");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const usage =
+    \\Mirrors Proton Pass custom items into a folder of your GNU pass store.
+    \\
+    \\Usage: proton-pass-sync [--config FILE] COMMAND
+    \\
+    \\Commands:
+    \\  run                        keep the mirror up to date
+    \\  sync [--allow-deletions]   update it once; the option confirms a large cleanup
+    \\  status                     show the last successful sync
+    \\
+;
+
+const stale_after = 24 * 60 * 60;
+
+const Command = union(enum) { run, sync: struct { allow_deletions: bool }, status, help, parse: parser.Mode };
+const Arguments = struct { config: ?[]const u8 = null, command: Command };
+
+fn parseArguments(args: []const []const u8) error{Usage}!Arguments {
+    var rest = args;
+    var path: ?[]const u8 = null;
+    if (rest.len >= 2 and std.mem.eql(u8, rest[0], "--config")) {
+        path = rest[1];
+        rest = rest[2..];
+    }
+    if (rest.len == 0) return error.Usage;
+    const name = rest[0];
+    const options = rest[1..];
+    const command: Command = command: {
+        if (std.mem.eql(u8, name, "__parse") and options.len == 1) {
+            break :command .{ .parse = std.meta.stringToEnum(parser.Mode, options[0]) orelse return error.Usage };
+        }
+        if (std.mem.eql(u8, name, "sync")) {
+            if (options.len == 0) break :command .{ .sync = .{ .allow_deletions = false } };
+            if (options.len == 1 and std.mem.eql(u8, options[0], "--allow-deletions")) break :command .{ .sync = .{ .allow_deletions = true } };
+            return error.Usage;
+        }
+        if (options.len != 0) return error.Usage;
+        if (std.mem.eql(u8, name, "run")) break :command .run;
+        if (std.mem.eql(u8, name, "status")) break :command .status;
+        if (std.mem.eql(u8, name, "help") or std.mem.eql(u8, name, "--help") or std.mem.eql(u8, name, "-h")) break :command .help;
+        return error.Usage;
+    };
+    return .{ .config = path, .command = command };
+}
+
+/// Returns the exit code.
+pub fn main(init: std.process.Init) u8 {
+    hideMemory();
+    var buffer: [1024]u8 = undefined;
+    var stderr: Io.File.Writer = .initStreaming(.stderr(), init.io, &buffer);
+    const log = &stderr.interface;
+    defer log.flush() catch {};
+    const args = init.minimal.args.toSlice(init.arena.allocator()) catch return 1;
+    const arguments = parseArguments(args[1..]) catch {
+        log.writeAll(usage) catch {};
+        return 2;
+    };
+    return execute(init, arguments, log) catch |err| {
+        log.print("error: {s}\n", .{explain(err)}) catch {};
+        return 1;
+    };
+}
+
+fn execute(init: std.process.Init, arguments: Arguments, log: *Io.Writer) !u8 {
+    const io = init.io;
+    switch (arguments.command) {
+        .help => {
+            try log.writeAll(usage);
+            return 0;
+        },
+        .parse => |mode| {
+            var wiping: memory.Wiping = .{ .child = std.heap.page_allocator };
+            var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
+            defer arena.deinit();
+            try parser.run(arena.allocator(), io, mode, .limited(child.max_output));
+            return 0;
+        },
+        else => {},
+    }
+    const arena = init.arena.allocator();
+    const settings = try loadSettings(arena, io, init.environ_map, arguments.config);
+    switch (arguments.command) {
+        .status => return status(arena, io, settings, log),
+        .sync => |options| {
+            const self_exe = try std.process.executablePathAlloc(io, arena);
+            return @intFromBool(!try cycle(io, settings, .{ .self_exe = self_exe, .allow_deletions = options.allow_deletions }, log));
+        },
+        .run => {
+            const self_exe = try std.process.executablePathAlloc(io, arena);
+            var failures: u5 = 0;
+            while (true) {
+                const ok = cycle(io, settings, .{ .self_exe = self_exe }, log) catch |err| failed: {
+                    try log.print("error: {s}\n", .{explain(err)});
+                    break :failed false;
+                };
+                failures = if (ok) 0 else failures +| 1;
+                try log.flush();
+                // The boot clock keeps counting during sleep, so a laptop syncs soon after waking up.
+                try io.sleep(.fromSeconds(delay(settings.interval_seconds, failures)), .boot);
+            }
+        },
+        .help, .parse => unreachable,
+    }
+}
+
+/// Retries after 1, 2, 4... minutes, but never less often than the normal interval.
+fn delay(interval: u32, failures: u5) u32 {
+    if (failures == 0) return interval;
+    return @min(interval, @as(u32, 60) << @min(failures - 1, 10));
+}
+
+/// Runs one cycle and logs its result. Returns whether nothing needs attention.
+fn cycle(io: Io, settings: config.Settings, options: sync.Options, log: *Io.Writer) !bool {
+    var wiping: memory.Wiping = .{ .child = std.heap.page_allocator };
+    var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer arena.deinit();
+    const report = try sync.run(arena.allocator(), io, settings, options);
+    try describe(report, log);
+    return report.healthy();
+}
+
+fn describe(report: sync.Report, log: *Io.Writer) !void {
+    for (report.problems) |problem| {
+        try log.print("skipped {t} {s}: {s}\n", .{ problem.kind, problem.id, explain(problem.reason) });
+    }
+    if (report.deletions_blocked > 0) {
+        try log.print(
+            "kept {d} entries that disappeared from Proton; if that is expected, run: proton-pass-sync sync --allow-deletions\n",
+            .{report.deletions_blocked},
+        );
+    }
+    try log.print("items: {d}, written: {d}, deleted: {d}, skipped: {d}\n", .{ report.items, report.written, report.deleted, report.problems.len });
+}
+
+fn status(arena: Allocator, io: Io, settings: config.Settings, log: *Io.Writer) !u8 {
+    const state = Io.Dir.openDirAbsolute(io, settings.state_dir, .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            try log.writeAll("never synced\n");
+            return 1;
+        },
+        else => return err,
+    };
+    defer state.close(io);
+    const cache = try cache_file.load(arena, io, state) orelse cache_file.Cache{};
+    return describeStatus(cache, Io.Timestamp.now(io, .real).toSeconds(), log);
+}
+
+fn describeStatus(cache: cache_file.Cache, now: i64, log: *Io.Writer) !u8 {
+    const last = cache.last_success orelse {
+        try log.writeAll("never synced\n");
+        return 1;
+    };
+    var entries: usize = 0;
+    for (cache.items) |item| entries += item.entries.len;
+    const age = @max(0, now - last);
+    try log.print("last sync: {d} minutes ago, items: {d}, entries: {d}, skipped: {d}, deletions waiting: {d}\n", .{
+        @divFloor(age, 60), cache.items.len, entries, cache.skipped, cache.deletions_blocked,
+    });
+    return @intFromBool(age > stale_after or cache.skipped > 0 or cache.deletions_blocked > 0);
+}
+
+fn loadSettings(arena: Allocator, io: Io, env: *const std.process.Environ.Map, given: ?[]const u8) !config.Settings {
+    const home = env.get("HOME") orelse return error.HomeNotSet;
+    const path = given orelse if (env.get("XDG_CONFIG_HOME")) |dir|
+        try std.fs.path.join(arena, &.{ dir, "proton-pass-sync/config.json" })
+    else
+        try std.fs.path.join(arena, &.{ home, ".config/proton-pass-sync/config.json" });
+    const json = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return error.ConfigNotFound,
+        else => return err,
+    };
+    return config.parse(arena, json, .{
+        .home = home,
+        .gnupg_home = env.get("GNUPGHOME"),
+        .state_home = env.get("XDG_STATE_HOME"),
+        .credentials = env.get("CREDENTIALS_DIRECTORY"),
+    });
+}
+
+/// No core dumps, and on Linux no reading of our memory by other programs of the same user.
+fn hideMemory() void {
+    std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 }) catch {};
+    if (builtin.os.tag == .linux) {
+        _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+    }
+}
+
+fn explain(err: anyerror) []const u8 {
+    return switch (err) {
+        error.AlreadyRunning => "another sync is running",
+        error.ChildFailed => "pass-cli failed; Proton may be unreachable",
+        error.ChildTimedOut => "a helper program took too long",
+        error.ConfigNotFound => "no configuration file",
+        error.DuplicatePath => "another item or field uses the same name",
+        error.EncryptionFailed => "gpg could not encrypt; check the keys in .gpg-id",
+        error.FolderNotOurs => "the mirror folder exists but was not created by proton-pass-sync",
+        error.InvalidConfig => "the configuration is not valid JSON of the expected shape",
+        error.InvalidName => "the title, a section or a field name cannot be used as a file name",
+        error.ItemNotActive => "the item was moved to the trash during the sync",
+        error.LoginFailed => "Proton refused the login or is unreachable",
+        error.LoginNeeded => "not logged in, and no token file is configured",
+        error.MissingConfigKey => "the configuration needs vaults, pass_cli and gpg",
+        error.NoRecipients => "no .gpg-id found; run pass init first",
+        error.PathMustBeAbsolute => "paths in the configuration must be absolute",
+        error.StoreNotFound => "the GNU pass store does not exist; run pass init first",
+        error.TokenUnreadable => "the token file is missing or empty",
+        error.UnexpectedProtonData => "pass-cli returned data in an unknown format",
+        error.UnknownConfigKey => "the configuration has an unknown key",
+        else => @errorName(err),
+    };
+}
+
+test parseArguments {
+    const T = std.testing;
+    try T.expectEqual(Command.run, (try parseArguments(&.{"run"})).command);
+    const with_config = try parseArguments(&.{ "--config", "/c", "sync", "--allow-deletions" });
+    try T.expectEqualStrings("/c", with_config.config.?);
+    try T.expect(with_config.command.sync.allow_deletions);
+    try T.expect(!(try parseArguments(&.{"sync"})).command.sync.allow_deletions);
+    try T.expectEqual(parser.Mode.item, (try parseArguments(&.{ "__parse", "item" })).command.parse);
+    for ([_][]const []const u8{ &.{}, &.{"--config"}, &.{"nope"}, &.{ "run", "x" }, &.{ "sync", "x" }, &.{"__parse"}, &.{ "__parse", "x" } }) |args| {
+        try T.expectError(error.Usage, parseArguments(args));
+    }
+}
+
+test delay {
+    try std.testing.expectEqual(900, delay(900, 0));
+    for ([_]u32{ 60, 120, 240, 480, 900, 900 }, 1..) |seconds, failures| try std.testing.expectEqual(seconds, delay(900, @intCast(failures)));
+    try std.testing.expectEqual(900, delay(900, 31));
+    try std.testing.expectEqual(61440, delay(1 << 30, 31));
+}
+
+test describeStatus {
+    var buffer: [1024]u8 = undefined;
+    var log: Io.Writer = .fixed(&buffer);
+    try std.testing.expectEqual(1, try describeStatus(.{}, 0, &log));
+    try std.testing.expectEqual(0, try describeStatus(.{ .last_success = 0 }, stale_after, &log));
+    try std.testing.expectEqual(1, try describeStatus(.{ .last_success = 0 }, stale_after + 1, &log));
+    try std.testing.expectEqual(1, try describeStatus(.{ .last_success = 0, .skipped = 1 }, 0, &log));
+    try std.testing.expectEqual(1, try describeStatus(.{ .last_success = 0, .deletions_blocked = 1 }, 0, &log));
+}
+
+test describe {
+    var buffer: [512]u8 = undefined;
+    var log: Io.Writer = .fixed(&buffer);
+    try describe(.{ .items = 2, .written = 3, .problems = &.{.{ .kind = .item, .id = "abc", .reason = error.DuplicatePath }}, .deletions_blocked = 4 }, &log);
+    try std.testing.expectEqualStrings(
+        \\skipped item abc: another item or field uses the same name
+        \\kept 4 entries that disappeared from Proton; if that is expected, run: proton-pass-sync sync --allow-deletions
+        \\items: 2, written: 3, deleted: 0, skipped: 1
+        \\
+    , log.buffered());
+}

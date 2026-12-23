@@ -1,0 +1,141 @@
+//! Fake pass-cli and gpg. The name it is started under picks the role, and its answers come from
+//! world.json in its own folder, because the real program gives its children a minimal environment.
+const std = @import("std");
+const Io = std.Io;
+
+pub const World = struct {
+    offline: bool = false,
+    /// Lists whatever this contains instead of the items.
+    raw_list: []const u8 = "",
+    /// Listing this vault fails.
+    broken_share: []const u8 = "",
+    /// Viewing this item fails.
+    broken_item: []const u8 = "",
+    broken_gpg: bool = false,
+    /// gpg "succeeds" but returns its input.
+    plaintext_gpg: bool = false,
+    items: []const Item = &.{},
+
+    pub const Item = struct {
+        id: []const u8,
+        share_id: []const u8 = "share",
+        state: []const u8 = "Active",
+        modified: []const u8 = "t1",
+        title: []const u8,
+        fields: []const Field = &.{},
+    };
+    pub const Field = struct { section: []const u8 = "prod", name: []const u8 = "token", value: []const u8 };
+};
+
+pub const token = "fake-token";
+pub const header = "\x85fake ciphertext for";
+
+pub fn main(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(arena);
+    // The path it was started with. Asking the system instead can return another hard link to this file.
+    const self = args[0];
+    var dir = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(self).?, .{});
+    defer dir.close(io);
+    const world = try std.json.parseFromSliceLeaky(World, arena, try dir.readFileAlloc(io, "world.json", arena, .unlimited), .{});
+
+    var buffer: [4096]u8 = undefined;
+    var stdout: Io.File.Writer = .initStreaming(.stdout(), io, &buffer);
+    const out = &stdout.interface;
+    const code = if (std.mem.eql(u8, std.fs.path.basename(self), "gpg"))
+        try gpg(arena, io, world, args[1..], out)
+    else
+        try passCli(arena, io, dir, world, init.environ_map, args[1..], out);
+    try out.flush();
+    // The real tool must never repeat this in its own messages.
+    if (code != 0) std.debug.print("secret-in-stderr\n", .{});
+    return code;
+}
+
+fn passCli(arena: std.mem.Allocator, io: Io, dir: Io.Dir, world: World, env: *std.process.Environ.Map, args: []const []const u8, out: *Io.Writer) !u8 {
+    const log = try dir.createFile(io, try std.mem.join(arena, "-", &.{ "call", args[0], if (args.len > 1) args[1] else "", &std.fmt.hex(random(io)) }), .{});
+    log.close(io);
+    if (world.offline) return 1;
+    var session = try Io.Dir.openDirAbsolute(io, env.get("PROTON_PASS_SESSION_DIR") orelse return 9, .{});
+    defer session.close(io);
+    if (std.mem.eql(u8, args[0], "login")) {
+        if (!std.mem.eql(u8, env.get("PROTON_PASS_PERSONAL_ACCESS_TOKEN") orelse "", token)) return 1;
+        try session.writeFile(io, .{ .sub_path = "session", .data = "" });
+        return 0;
+    }
+    // Only the login may see the token.
+    if (env.contains("PROTON_PASS_PERSONAL_ACCESS_TOKEN")) return 9;
+    session.access(io, "session", .{}) catch return 1;
+
+    var json: std.json.Stringify = .{ .writer = out };
+    const share = option(args, "--share-id") orelse return 9;
+    if (std.mem.eql(u8, args[1], "list")) {
+        if (std.mem.eql(u8, share, world.broken_share)) return 1;
+        if (world.raw_list.len != 0) {
+            try out.writeAll(world.raw_list);
+            return 0;
+        }
+        try json.beginObject();
+        try json.objectField("items");
+        try json.beginArray();
+        for (world.items) |item| {
+            if (!std.mem.eql(u8, item.share_id, share) or !std.mem.eql(u8, item.state, "Active")) continue;
+            try json.write(.{ .id = item.id, .share_id = share, .state = item.state, .modify_time = item.modified, .title = item.title, .item_type = "custom" });
+        }
+        try json.endArray();
+        try json.endObject();
+        return 0;
+    }
+    const id = option(args, "--item-id") orelse return 9;
+    if (std.mem.eql(u8, id, world.broken_item)) return 1;
+    const Content = union(enum) { Hidden: []const u8, Totp: []const u8 };
+    const Section = struct { section_name: []const u8, section_fields: []const struct { name: []const u8, content: Content } };
+    for (world.items) |item| {
+        if (!std.mem.eql(u8, item.id, id)) continue;
+        const sections = try arena.alloc(Section, item.fields.len + 1);
+        for (item.fields, sections[0..item.fields.len]) |field, *section| section.* = .{
+            .section_name = field.section,
+            .section_fields = try arena.dupe(@typeInfo(@FieldType(Section, "section_fields")).pointer.child, &.{.{ .name = field.name, .content = .{ .Hidden = field.value } }}),
+        };
+        // Not mirrored.
+        sections[item.fields.len] = .{ .section_name = "2fa", .section_fields = &.{.{ .name = "code", .content = .{ .Totp = "otpauth://fake" } }} };
+        try json.write(.{ .item = .{
+            .id = id,
+            .share_id = share,
+            .state = item.state,
+            .modify_time = item.modified,
+            .content = .{ .title = item.title, .note = "", .content = .{ .Custom = .{ .sections = sections } } },
+        } });
+        return 0;
+    }
+    return 1;
+}
+
+/// "Encrypts" by writing a header, the recipients and the input with every bit flipped.
+fn gpg(arena: std.mem.Allocator, io: Io, world: World, args: []const []const u8, out: *Io.Writer) !u8 {
+    if (world.broken_gpg) return 2;
+    var in: Io.File.Reader = .initStreaming(.stdin(), io, &.{});
+    const text = try in.interface.allocRemaining(arena, .unlimited);
+    if (world.plaintext_gpg) {
+        try out.writeAll(text);
+        return 0;
+    }
+    try out.writeAll(header);
+    for (args, 0..) |arg, i| if (std.mem.eql(u8, arg, "--recipient")) try out.print(" {s}", .{args[i + 1]});
+    try out.writeAll("\n");
+    for (text) |*byte| byte.* = ~byte.*;
+    try out.writeAll(text);
+    return 0;
+}
+
+fn option(args: []const []const u8, name: []const u8) ?[]const u8 {
+    for (args, 0..) |arg, i| if (std.mem.eql(u8, arg, name) and i + 1 < args.len) return args[i + 1];
+    return null;
+}
+
+fn random(io: Io) u64 {
+    var bytes: [8]u8 = undefined;
+    io.random(&bytes);
+    return @bitCast(bytes);
+}

@@ -1,5 +1,42 @@
 # proton-pass-sync
 
+## Zig rewrite (in progress)
+
+A rewrite as a small daemon lives beside the Rust code until it can replace it. It has no
+third-party packages and is a static binary on Linux. The rest of this README describes the
+Rust version.
+
+- The daemon owns one folder of the pass store (`proton/` by default) and makes it match
+  Proton. Local changes there are overwritten. Nothing else in the store is touched.
+- Entries deleted in Proton are deleted locally. If a vault suddenly lists nothing, or more
+  than half of the entries vanish, they are kept until `sync --allow-deletions`.
+- An item that cannot be mirrored is skipped and reported by its ID; the others continue.
+
+```sh
+zig build test                 # real gpg and pass are tested too when they are on PATH
+zig build --release            # zig-out/bin/proton-pass-sync
+proton-pass-sync sync          # once
+proton-pass-sync run           # every 15 minutes
+proton-pass-sync status
+```
+
+The configuration is `~/.config/proton-pass-sync/config.json`. It never contains the token:
+
+```json
+{
+    "vaults": [{ "share_id": "SHARE_ID" }],
+    "pass_cli": "/absolute/path/to/pass-cli",
+    "gpg": "/absolute/path/to/gpg",
+    "token_file": "/absolute/path/to/token"
+}
+```
+
+Optional keys: `store`, `folder`, `state_dir`, `interval_seconds`, and `folder` per vault.
+Under systemd, the credential `proton-token` is used when `token_file` is not set.
+
+Not done yet: Landlock, seccomp and Seatbelt sandboxing, service files, Nix packaging, and a
+trial with a real Proton account.
+
 ## Isolated NixOS system mode
 
 The development branch additionally exports `nixosModules.default`. This mode

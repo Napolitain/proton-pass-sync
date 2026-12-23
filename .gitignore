@@ -17,3 +17,7 @@
 /.password-store/
 /.gnupg/
 proton-pass-sync.local.toml
+
+# Zig build output
+/.zig-cache/
+/zig-out/

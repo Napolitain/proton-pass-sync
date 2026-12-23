@@ -1,0 +1,8 @@
+.{
+    .name = .proton_pass_sync,
+    .version = "0.2.0",
+    .fingerprint = 0x2680896b3b4aa7df, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "tools", "LICENSE", "README.md" },
+}
