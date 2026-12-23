@@ -37,6 +37,34 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --all-targets --all-features
 
+  zig:
+    name: Zig rewrite (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # Uses minimum_zig_version from build.zig.zon.
+      - uses: mlugg/setup-zig@v2.2.1
+      - name: Install test tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes gnupg pass kcov
+      - name: Install test tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install gnupg pass
+      - run: zig fmt --check build.zig src tests tools
+      - run: zig build test
+      - name: Coverage
+        if: runner.os == 'Linux'
+        run: zig build coverage
+      - name: Static release binary
+        if: runner.os == 'Linux'
+        run: |
+          zig build --release -Dtarget=x86_64-linux
+          file zig-out/bin/proton-pass-sync | grep 'statically linked'
+
   msrv:
     name: Rust 1.80 minimum version
     runs-on: ubuntu-latest
