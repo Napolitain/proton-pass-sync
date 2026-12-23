@@ -57,9 +57,17 @@ pub fn main(init: std.process.Init) !u8 {
     return code;
 }
 
+extern "c" fn sandbox_check(pid: c_int, operation: ?[*:0]const u8, kind: c_int, ...) c_int;
+
 /// Refuse to work outside the sandbox meant for this role, so that every scenario checks it.
 fn confined(is_gpg: bool) bool {
-    if (@import("builtin").os.tag != .linux) return true;
+    if (@import("builtin").os.tag != .linux) {
+        // Nothing listens there, but only pass-cli is allowed to find out.
+        const c = std.c;
+        const address: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, 443), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+        const refused = c.errno(c.connect(c.socket(c.AF.INET, c.SOCK.STREAM, 0), @ptrCast(&address), @sizeOf(c.sockaddr.in))) == .PERM;
+        return sandbox_check(c.getpid(), null, 0) != 0 and refused == is_gpg;
+    }
     const linux = std.os.linux;
     const filtered = linux.prctl(@backingInt(linux.PR.GET_SECCOMP), 0, 0, 0, 0) == linux.SECCOMP.MODE.FILTER;
     const internet = linux.errno(linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0)) == .SUCCESS;

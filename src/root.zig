@@ -12,6 +12,7 @@ pub const names = @import("names.zig");
 pub const parser = @import("parser.zig");
 pub const proton = @import("proton.zig");
 pub const sandbox = @import("sandbox.zig");
+pub const seatbelt = @import("seatbelt.zig");
 pub const seccomp = @import("seccomp.zig");
 pub const store = @import("store.zig");
 pub const sync = @import("sync.zig");

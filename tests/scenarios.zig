@@ -384,7 +384,7 @@ test "the program itself: exit codes, messages and no secrets" {
     try Run.program(&h, &.{"status"}, 1, "sandbox: ");
     try h.set(.{ .items = &.{ item("1", "title-a", "value-a"), item("2", "title-b", "value-b") } });
     try Run.program(&h, &.{"sync"}, 0, "written: 2");
-    if (@import("builtin").os.tag == .linux) try Run.program(&h, &.{"sync"}, 0, "seccomp on");
+    try Run.program(&h, &.{"sync"}, 0, if (@import("builtin").os.tag == .linux) "seccomp on" else "Seatbelt for");
     try Run.program(&h, &.{"status"}, 0, "entries: 2");
     try h.set(.{});
     try Run.program(&h, &.{"sync"}, 1, "--allow-deletions");

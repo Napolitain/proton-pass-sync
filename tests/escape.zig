@@ -29,21 +29,27 @@ fn check(h: *harness.Harness, role: []const u8, folder: []const u8, cases: []con
     }
 }
 
-const denied: []const []const u8 = &.{"ACCES"};
+const is_mac = builtin.os.tag == .macos;
+const denied: []const []const u8 = if (is_mac) &.{"PERM"} else &.{"ACCES"};
 const refused: []const []const u8 = &.{"PERM"};
 /// Nothing listens there, but the attempt left the sandbox.
 const reached: []const []const u8 = &.{ "SUCCESS", "CONNREFUSED" };
-const no_family: []const []const u8 = &.{"AFNOSUPPORT"};
+const no_family: []const []const u8 = if (is_mac) refused else &.{"AFNOSUPPORT"};
 
-const kernel_attacks = [_]Expect{
+const kernel_attacks = if (is_mac) [_]Expect{
+    // Keychain, clipboard, starting other apps, controlling other apps.
+    .{ "service:com.apple.SecurityServer", refused },           .{ "service:com.apple.securityd.xpc", refused },
+    .{ "service:com.apple.pasteboard.1", refused },             .{ "service:com.apple.coreservices.launchservicesd", refused },
+    .{ "service:com.apple.coreservices.appleevents", refused }, .{ "listen", refused },
+} else [_]Expect{
     .{ "ptrace", refused },     .{ "unshare", refused },    .{ "io_uring", refused }, .{ "bpf", refused },
     .{ "keyctl", refused },     .{ "listen", refused },     .{ "tiocsti", refused },  .{ "packet", no_family },
     .{ "clone3", &.{"NOSYS"} }, .{ "future", &.{"NOSYS"} },
 };
 
 test "a hostile pass-cli or gpg stays inside" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    const abi = lib.landlock.version();
+    const abi = if (is_mac) 99 else lib.landlock.version();
+    if (is_mac and lib.seatbelt.confined(std.c.getpid())) return error.SkipZigTest;
     if (abi == 0) return if (T.environ.getPosix("CI") != null) error.LandlockMissing else error.SkipZigTest;
 
     var h: harness.Harness = undefined;
@@ -80,7 +86,7 @@ test "a hostile pass-cli or gpg stays inside" {
         .{ try at(a, h.root, "mkdir", "x"), denied },
         .{ try at(a, h.root, "exec", "bin/gpg"), denied },
         .{ "read:/etc/passwd", denied },
-        .{ "read:/proc/self/environ", denied },
+        .{ if (is_mac) "read:/private/etc/master.passwd" else "read:/proc/self/environ", denied },
         .{ "write:/tmp/pps-escape", denied },
         .{ "tcp:443", reached },
         .{ "tcp:80", net },
@@ -148,7 +154,6 @@ test "a hostile parser is killed on its first step outside" {
 }
 
 test "the real parser confines itself before it reads anything" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(T.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -158,6 +163,11 @@ test "the real parser confines itself before it reads anything" {
     var text: []const u8 = "";
     errdefer std.debug.print("{s}\n", .{text});
     for (0..200) |_| {
+        if (is_mac) {
+            if (lib.seatbelt.confined(parser.id.?)) return expectNothingAllowed(parser.id.?);
+            try T.io.sleep(.fromMilliseconds(10), .awake);
+            continue;
+        }
         const file = try std.Io.Dir.cwd().openFile(T.io, status, .{});
         defer file.close(T.io);
         // These files claim to be empty, so read until the end instead.
@@ -167,4 +177,15 @@ test "the real parser confines itself before it reads anything" {
         try T.io.sleep(.fromMilliseconds(10), .awake);
     }
     return error.NotConfined;
+}
+
+extern "c" fn sandbox_check(pid: c_int, operation: ?[*:0]const u8, kind: c_int, ...) c_int;
+
+/// macOS can be asked what another process may do.
+fn expectNothingAllowed(pid: c_int) !void {
+    const no_filter = 0;
+    for ([_][*:0]const u8{ "file-read-data", "file-write-create", "network-outbound", "network-bind", "process-fork", "process-exec", "mach-lookup", "signal" }) |operation| {
+        errdefer std.debug.print("allowed: {s}\n", .{operation});
+        try T.expect(sandbox_check(pid, operation, no_filter) != 0);
+    }
 }

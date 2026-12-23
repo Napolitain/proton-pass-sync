@@ -34,23 +34,30 @@ The configuration is `~/.config/proton-pass-sync/config.json`. It never contains
 Optional keys: `store`, `folder`, `state_dir`, `interval_seconds`, and `folder` per vault.
 Under systemd, the credential `proton-token` is used when `token_file` is not set.
 
-### Sandbox (Linux)
+### Sandbox
 
-Each part gets only what it needs, enforced by the kernel through Landlock and seccomp:
+Each part gets only what it needs, enforced by the kernel: Landlock and seccomp on Linux,
+Seatbelt on macOS.
 
 | Part | Files | Network | Other |
 | --- | --- | --- | --- |
 | Parser of Proton's answers | none | none | can only use memory and its open pipes |
 | `pass-cli` | its private session folder | HTTPS and DNS | cannot read the store, token or GPG keys |
 | `gpg` | reads its home, writes nothing | none | may use GnuPG's own sockets |
-| The sync itself | reads the store, writes `proton/` and its state | HTTPS and DNS | |
+| The sync itself (Linux only) | reads the store, writes `proton/` and its state | HTTPS and DNS | |
 
-All Landlock versions work. On an older kernel the missing protections are left out and the
+On Linux, all Landlock versions work. On an older kernel the missing protections are left out and the
 sync still runs: network ports need ABI 4, signals 6, other programs' socket files 9, UDP 10.
 `status` and the log show what is active. One `gpg --list-keys` runs before the sandbox starts,
 so that GnuPG can do its own housekeeping.
 
-Not done yet: a sandbox on macOS, service files, Nix packaging, and a trial with a real Proton
+On macOS a confined program cannot confine its helpers further, so the sync itself runs
+unconfined there. It never interprets Proton's raw answers. `gpg` may also write its own
+`trustdb.gpg`, because it refuses to run otherwise, and `pass-cli` may ask the system to check
+certificates. The Keychain is out of reach for all helpers. Started inside another sandbox,
+nothing can be added, and `status` says so.
+
+Not done yet: service files, Nix packaging, and a trial with a real Proton
 account.
 
 ## Isolated NixOS system mode

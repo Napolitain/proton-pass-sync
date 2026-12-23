@@ -14,6 +14,14 @@ fn find(a: std.mem.Allocator, name: []const u8) !?[]const u8 {
 }
 
 test "real gpg encrypts and real pass decrypts" {
+    try roundTrip(false);
+}
+
+test "the same when gpg reads keys through its background service" {
+    try roundTrip(true);
+}
+
+fn roundTrip(key_service: bool) !void {
     var h: harness.Harness = undefined;
     // Agent sockets have a short path limit, so keep the key folder outside the deep test directory.
     try h.init();
@@ -31,6 +39,8 @@ test "real gpg encrypts and real pass decrypts" {
     const home = try std.fmt.allocPrint(a, "/tmp/pps-test-{s}", .{&std.fmt.hex(@as(u32, @bitCast(bytes)))});
     try std.Io.Dir.cwd().createDir(T.io, home, .fromMode(0o700));
     defer std.Io.Dir.cwd().deleteTree(T.io, home) catch {};
+
+    if (key_service) try std.Io.Dir.cwd().writeFile(T.io, .{ .sub_path = try std.fs.path.join(a, &.{ home, "common.conf" }), .data = "use-keyboxd\n" });
 
     var env: std.process.Environ.Map = .init(a);
     try env.put("PATH", T.environ.getPosix("PATH").?);

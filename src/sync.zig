@@ -272,7 +272,12 @@ pub fn run(arena: Allocator, io: Io, settings: config.Settings, options: Options
     defer store.close();
     try gpg.prepare(arena, io, settings);
     // Everything after this point deals with data from outside.
-    const protection = if (options.confine) sandbox.enter(try policy(arena, settings, options.self_exe)) else null;
+    const protection = if (!options.confine)
+        null
+    else if (sandbox.nests)
+        sandbox.enter(try policy(arena, settings, options.self_exe))
+    else
+        sandbox.available();
     const old = try cache_file.load(arena, io, state);
     var cycle: Cycle = .{
         .arena = arena,
