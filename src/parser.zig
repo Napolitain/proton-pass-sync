@@ -5,14 +5,18 @@ const frames = @import("frames.zig");
 const sandbox = @import("sandbox.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Mode = enum { list, item };
+pub const Mode = enum { vaults, list, item };
 
+/// Strings per vault: name, share id.
+pub const vault_width = 2;
 /// Strings per item in a listing: id, share id, state, modification time, type.
 pub const list_width = 5;
 /// Strings before the fields of one item: id, share id, state, modification time, title.
 pub const item_header = 5;
-/// Strings per field: section, name, value.
+/// Strings per field: section, name, value. The section is empty for a field outside any section.
 pub const field_width = 3;
+
+const Vaults = struct { vaults: []const struct { name: []const u8, share_id: []const u8 } };
 
 const List = struct {
     items: []const struct {
@@ -33,19 +37,22 @@ const View = struct {
         content: struct {
             title: []const u8,
             content: struct { Custom: struct { sections: []const Section } },
+            extra_fields: []const Field = &.{},
         },
     },
 };
 
-const Section = struct {
-    section_name: []const u8,
-    section_fields: []const struct { name: []const u8, content: std.json.Value },
-};
+const Section = struct { section_name: []const u8, section_fields: []const Field };
+const Field = struct { name: []const u8, content: std.json.Value };
 
 pub fn parse(arena: Allocator, mode: Mode, json: []const u8) ![]const []const u8 {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     var out: std.ArrayList([]const u8) = .empty;
     switch (mode) {
+        .vaults => {
+            const listing = try std.json.parseFromSliceLeaky(Vaults, arena, json, options);
+            for (listing.vaults) |vault| try out.appendSlice(arena, &.{ vault.name, vault.share_id });
+        },
         .list => {
             const list = try std.json.parseFromSliceLeaky(List, arena, json, options);
             for (list.items) |item| {
@@ -56,14 +63,21 @@ pub fn parse(arena: Allocator, mode: Mode, json: []const u8) ![]const []const u8
             const view = try std.json.parseFromSliceLeaky(View, arena, json, options);
             const item = view.item;
             try out.appendSlice(arena, &.{ item.id, item.share_id, item.state, item.modify_time, item.content.title });
-            for (item.content.content.Custom.sections) |section| for (section.section_fields) |field| {
-                const value = textValue(field.content) orelse continue;
-                if (value.len == 0) continue;
-                try out.appendSlice(arena, &.{ section.section_name, field.name, value });
-            };
+            try appendFields(arena, &out, "", item.content.extra_fields);
+            for (item.content.content.Custom.sections) |section| {
+                try appendFields(arena, &out, section.section_name, section.section_fields);
+            }
         },
     }
     return out.items;
+}
+
+fn appendFields(arena: Allocator, out: *std.ArrayList([]const u8), section: []const u8, fields: []const Field) !void {
+    for (fields) |field| {
+        const value = textValue(field.content) orelse continue;
+        if (value.len == 0) continue;
+        try out.appendSlice(arena, &.{ section, field.name, value });
+    }
 }
 
 /// Text and hidden fields look like {"Hidden":"value"}. Other kinds (TOTP, dates) are not mirrored.
@@ -92,6 +106,10 @@ test "Proton CLI fixtures" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const vaults = try parse(a, .vaults,
+        \\{"vaults":[{"name":"n","vault_id":"v","share_id":"s"}]}
+    );
+    for ([_][]const u8{ "n", "s" }, vaults) |e, got| try std.testing.expectEqualStrings(e, got);
     const list = try parse(a, .list,
         \\{"items":[{"id":"i","share_id":"s","state":"Active","modify_time":"t","item_type":"custom","title":"x","flags":[]}]}
     );
@@ -101,9 +119,10 @@ test "Proton CLI fixtures" {
         \\"content":{"Custom":{"sections":[{"section_name":"prod","section_fields":[
         \\{"name":"token","content":{"Hidden":"fake"}},{"name":"url","content":{"Text":"u"}},{"name":"empty","content":{"Text":""}},
         \\{"name":"code","content":{"Totp":"otpauth://x"}},{"name":"when","content":{"Timestamp":1}},{"name":"new","content":"Unknown"}
-        \\]}]}}}},"attachments":[]}
+        \\]}]}},"extra_fields":[{"name":"user","content":{"Text":"me"}},{"name":"none","content":{"Text":""}},
+        \\{"name":"day","content":{"Timestamp":1}}]}},"attachments":[]}
     );
-    const expected = [_][]const u8{ "i", "s", "Active", "t", "Svc", "prod", "token", "fake", "prod", "url", "u" };
+    const expected = [_][]const u8{ "i", "s", "Active", "t", "Svc", "", "user", "me", "prod", "token", "fake", "prod", "url", "u" };
     try std.testing.expectEqual(expected.len, item.len);
     for (expected, item) |e, got| try std.testing.expectEqualStrings(e, got);
 }
@@ -112,6 +131,7 @@ test "rejects other shapes" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_][]const u8{ "", "[]", "{}", "{\"items\":[{}]}", "{\"items\":[]" }) |json| {
+        if (parse(arena.allocator(), .vaults, json)) |_| return error.TestUnexpectedResult else |_| {}
         if (parse(arena.allocator(), .list, json)) |_| return error.TestUnexpectedResult else |_| {}
         if (parse(arena.allocator(), .item, json)) |_| return error.TestUnexpectedResult else |_| {}
     }

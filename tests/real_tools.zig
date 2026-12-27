@@ -60,6 +60,6 @@ fn roundTrip(key_service: bool) !void {
     const value = "first line\nsecond: \u{e9}\n";
     try h.set(.{ .items = &.{harness.item("1", "my service", value)} });
     _ = try h.syncOk();
-    const shown = try std.process.run(a, T.io, .{ .environ_map = &env, .argv = &.{ pass.?, "show", "proton/my service/prod/token" } });
+    const shown = try std.process.run(a, T.io, .{ .environ_map = &env, .argv = &.{ pass.?, "show", "proton/vault/my service/prod/token" } });
     try T.expectEqualStrings(value, shown.stdout);
 }

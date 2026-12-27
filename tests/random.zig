@@ -6,7 +6,7 @@ const World = harness.World;
 const T = std.testing;
 
 const titles = [_][]const u8{ "a", "b", "A", "c d", "caf\u{e9}", "..", "x/y" };
-const sections = [_][]const u8{ "prod", "dev" };
+const sections = [_][]const u8{ "prod", "" };
 
 test "after any history, the mirror matches Proton" {
     var h: harness.Harness = undefined;
@@ -44,7 +44,7 @@ test "after any history, the mirror matches Proton" {
         // Trouble in between: a local change, a lost cache, or an outage.
         switch (random.uintLessThan(u8, 6)) {
             0 => for (try h.files()) |file| if (std.mem.endsWith(u8, file, ".gpg")) {
-                try h.write(try std.mem.concat(a, u8, &.{ "store/proton/", file }), "edited");
+                try h.write(try std.mem.concat(a, u8, &.{ "store/proton/vault/", file }), "edited");
                 break;
             },
             1 => h.tmp.dir.deleteFile(T.io, "state/cache.json") catch {},
@@ -97,12 +97,12 @@ fn fuzzBytes(_: void, smith: *T.Smith) !void {
         try lib.frames.write(&out.writer, strings);
         try T.expectEqualSlices(u8, bytes, out.written());
     } else |_| {}
-    for ([_]lib.parser.Mode{ .list, .item }) |mode| {
+    for ([_]lib.parser.Mode{ .vaults, .list, .item }) |mode| {
         if (lib.parser.parse(a, mode, bytes)) |_| {} else |_| {}
     }
     if (lib.config.parse(a, bytes, .{ .home = "/h" })) |_| {} else |_| {}
-    if (lib.names.entryPath(a, "", bytes, "s", "f")) |path| {
-        try T.expectEqual(2, std.mem.countScalar(u8, path, '/'));
+    if (lib.names.entryPath(a, "v", bytes, "s", "f")) |path| {
+        try T.expectEqual(3, std.mem.countScalar(u8, path, '/'));
         try T.expect(std.mem.indexOf(u8, path, "..") == null or bytes.len > 2);
         try T.expect(!std.fs.path.isAbsolute(path));
     } else |_| {}

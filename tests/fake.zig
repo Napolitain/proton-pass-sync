@@ -15,7 +15,9 @@ pub const World = struct {
     /// gpg "succeeds" but returns its input.
     plaintext_gpg: bool = false,
     items: []const Item = &.{},
+    vaults: []const Vault = &.{ .{ .name = "vault", .share_id = "share" }, .{ .name = "small", .share_id = "small" }, .{ .name = "title-other", .share_id = "x" } },
 
+    pub const Vault = struct { name: []const u8, share_id: []const u8, vault_id: []const u8 = "id" };
     pub const Item = struct {
         id: []const u8,
         share_id: []const u8 = "share",
@@ -24,6 +26,7 @@ pub const World = struct {
         title: []const u8,
         fields: []const Field = &.{},
     };
+    /// Without a section, the field is directly in the item.
     pub const Field = struct { section: []const u8 = "prod", name: []const u8 = "token", value: []const u8 };
 };
 
@@ -88,7 +91,11 @@ fn passCli(arena: std.mem.Allocator, io: Io, dir: Io.Dir, world: World, env: *st
     dir.access(io, "session", .{}) catch return 1;
 
     var json: std.json.Stringify = .{ .writer = out };
-    const share = option(args, "--share-id") orelse return 9;
+    if (std.mem.eql(u8, args[0], "vault")) {
+        try json.write(.{ .vaults = world.vaults });
+        return 0;
+    }
+    const share = option(args, "--share-id=") orelse return 9;
     if (std.mem.eql(u8, args[1], "list")) {
         if (std.mem.eql(u8, share, world.broken_share)) return 1;
         if (world.raw_list.len != 0) {
@@ -106,25 +113,31 @@ fn passCli(arena: std.mem.Allocator, io: Io, dir: Io.Dir, world: World, env: *st
         try json.endObject();
         return 0;
     }
-    const id = option(args, "--item-id") orelse return 9;
+    const id = option(args, "--item-id=") orelse return 9;
     if (std.mem.eql(u8, id, world.broken_item)) return 1;
-    const Content = union(enum) { Hidden: []const u8, Totp: []const u8 };
-    const Section = struct { section_name: []const u8, section_fields: []const struct { name: []const u8, content: Content } };
+    const Content = union(enum) { Hidden: []const u8, Totp: []const u8, Timestamp: u32 };
+    const Field = struct { name: []const u8, content: Content };
+    const Section = struct { section_name: []const u8, section_fields: []const Field };
     for (world.items) |item| {
         if (!std.mem.eql(u8, item.id, id)) continue;
-        const sections = try arena.alloc(Section, item.fields.len + 1);
-        for (item.fields, sections[0..item.fields.len]) |field, *section| section.* = .{
-            .section_name = field.section,
-            .section_fields = try arena.dupe(@typeInfo(@FieldType(Section, "section_fields")).pointer.child, &.{.{ .name = field.name, .content = .{ .Hidden = field.value } }}),
-        };
+        var sections: std.ArrayList(Section) = .empty;
+        var extra: std.ArrayList(Field) = .empty;
         // Not mirrored.
-        sections[item.fields.len] = .{ .section_name = "2fa", .section_fields = &.{.{ .name = "code", .content = .{ .Totp = "otpauth://fake" } }} };
+        try sections.append(arena, .{ .section_name = "2fa", .section_fields = &.{.{ .name = "code", .content = .{ .Totp = "otpauth://fake" } }} });
+        try extra.append(arena, .{ .name = "expires", .content = .{ .Timestamp = 1 } });
+        for (item.fields) |field| {
+            const json_field: Field = .{ .name = field.name, .content = .{ .Hidden = field.value } };
+            if (field.section.len == 0)
+                try extra.append(arena, json_field)
+            else
+                try sections.append(arena, .{ .section_name = field.section, .section_fields = try arena.dupe(Field, &.{json_field}) });
+        }
         try json.write(.{ .item = .{
             .id = id,
             .share_id = share,
             .state = item.state,
             .modify_time = item.modified,
-            .content = .{ .title = item.title, .note = "", .content = .{ .Custom = .{ .sections = sections } } },
+            .content = .{ .title = item.title, .note = "", .content = .{ .Custom = .{ .sections = sections.items } }, .extra_fields = extra.items },
         } });
         return 0;
     }
@@ -149,7 +162,7 @@ fn gpg(arena: std.mem.Allocator, io: Io, world: World, args: []const []const u8,
 }
 
 fn option(args: []const []const u8, name: []const u8) ?[]const u8 {
-    for (args, 0..) |arg, i| if (std.mem.eql(u8, arg, name) and i + 1 < args.len) return args[i + 1];
+    for (args) |arg| if (std.mem.startsWith(u8, arg, name)) return arg[name.len..];
     return null;
 }
 

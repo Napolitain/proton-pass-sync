@@ -21,18 +21,23 @@ pub fn check(name: []const u8) Error!void {
     };
 }
 
-/// Path relative to the mirror folder: [vault folder/]title/section/field.gpg
+/// Path relative to the mirror folder: vault/title/[section/]field.gpg
 pub fn entryPath(
     arena: std.mem.Allocator,
-    vault_folder: []const u8,
+    vault: []const u8,
     title: []const u8,
     section: []const u8,
     field: []const u8,
 ) (Error || std.mem.Allocator.Error)![]u8 {
-    for ([_][]const u8{ title, section, field }) |name| try check(name);
-    if (vault_folder.len == 0) return std.mem.concat(arena, u8, &.{ title, "/", section, "/", field, suffix });
-    try check(vault_folder);
-    return std.mem.concat(arena, u8, &.{ vault_folder, "/", title, "/", section, "/", field, suffix });
+    var path: std.ArrayList(u8) = .empty;
+    for ([_][]const u8{ vault, title, section, field }, 0..) |name, i| {
+        if (i == 2 and name.len == 0) continue; // directly in the item
+        try check(name);
+        if (path.items.len != 0) try path.append(arena, '/');
+        try path.appendSlice(arena, name);
+    }
+    try path.appendSlice(arena, suffix);
+    return path.items;
 }
 
 /// Key under which names that differ only by ASCII case collide, as they do on macOS.
@@ -51,9 +56,14 @@ test entryPath {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try std.testing.expectEqualStrings("svc/prod/token.gpg", try entryPath(a, "", "svc", "prod", "token"));
-    try std.testing.expectEqualStrings("tokens/svc/prod/token.gpg", try entryPath(a, "tokens", "svc", "prod", "token"));
-    try std.testing.expectError(error.InvalidName, entryPath(a, "", "svc", "..", "token"));
-    try std.testing.expectError(error.InvalidName, entryPath(a, "../x", "svc", "prod", "token"));
+    try std.testing.expectEqualStrings("v/svc/prod/token.gpg", try entryPath(a, "v", "svc", "prod", "token"));
+    try std.testing.expectEqualStrings("v/svc/token.gpg", try entryPath(a, "v", "svc", "", "token"));
+    for ([_][4][]const u8{
+        .{ "", "svc", "prod", "token" },
+        .{ "../x", "svc", "prod", "token" },
+        .{ "v", "", "prod", "token" },
+        .{ "v", "svc", "..", "token" },
+        .{ "v", "svc", "prod", "" },
+    }) |parts| try std.testing.expectError(error.InvalidName, entryPath(a, parts[0], parts[1], parts[2], parts[3]));
     try std.testing.expectEqualStrings("svc/token.gpg", try foldAlloc(a, "SVC/Token.gpg"));
 }

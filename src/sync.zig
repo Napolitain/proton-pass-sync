@@ -23,7 +23,7 @@ pub const Options = struct {
 };
 
 pub const Problem = struct {
-    /// Vault share ID or item ID, never a title.
+    /// Vault name from the configuration, or item ID. Never the title of an item.
     id: []const u8,
     kind: enum { vault, item },
     reason: anyerror,
@@ -33,6 +33,8 @@ pub const Report = struct {
     items: usize = 0,
     written: usize = 0,
     deleted: usize = 0,
+    /// Items with nothing to mirror.
+    empty: usize = 0,
     /// Files kept because too many entries disappeared at once.
     deletions_blocked: usize = 0,
     problems: []const Problem = &.{},
@@ -47,7 +49,9 @@ pub const Report = struct {
 const State = enum { unchanged, changed, failed };
 
 const Work = struct {
-    vault: config.Vault,
+    vault: []const u8,
+    /// What this login calls the vault.
+    share_id: []const u8 = "",
     id: []const u8,
     modified: []const u8,
     old: ?cache_file.Item,
@@ -83,18 +87,21 @@ const Cycle = struct {
     }
 
     fn listVaults(c: *Cycle) !void {
+        const visible: anyerror![]const proton.Vault = c.client.vaults();
         for (c.settings.vaults) |vault| {
-            const listed = c.client.list(vault.share_id) catch |err| {
-                try c.problem(.vault, vault.share_id, err);
+            var share_id: []const u8 = "";
+            const listed = c.listVault(vault, visible, &share_id) catch |err| {
+                try c.problem(.vault, vault, err);
                 c.vaults_failed += 1;
                 try c.keepVault(vault);
                 continue;
             };
             if (listed.len == 0 and c.cachedCount(vault) > 0) c.vault_emptied = true;
             for (listed) |item| {
-                const old = c.old.find(vault.share_id, item.id);
+                const old = c.old.find(item.id);
                 try c.work.append(c.arena, .{
                     .vault = vault,
+                    .share_id = share_id,
                     .id = item.id,
                     .modified = item.modified,
                     .old = old,
@@ -104,25 +111,33 @@ const Cycle = struct {
         }
     }
 
-    fn cachedCount(c: *Cycle, vault: config.Vault) usize {
+    fn listVault(c: *Cycle, vault: []const u8, visible: anyerror![]const proton.Vault, share_id: *[]const u8) ![]const proton.Listed {
+        for (try visible) |found| if (std.mem.eql(u8, found.name, vault)) {
+            if (share_id.len != 0) return error.AmbiguousVault;
+            share_id.* = found.share_id;
+        };
+        if (share_id.len != 0) return c.client.list(share_id.*);
+        return error.VaultNotVisible;
+    }
+
+    fn cachedCount(c: *Cycle, vault: []const u8) usize {
         var count: usize = 0;
-        for (c.old.items) |item| count += @intFromBool(std.mem.eql(u8, item.share_id, vault.share_id));
+        for (c.old.items) |item| count += @intFromBool(std.mem.eql(u8, item.vault, vault));
         return count;
     }
 
     /// Carries over everything known about a vault that could not be listed.
-    fn keepVault(c: *Cycle, vault: config.Vault) !void {
-        for (c.old.items) |item| if (std.mem.eql(u8, item.share_id, vault.share_id)) {
+    fn keepVault(c: *Cycle, vault: []const u8) !void {
+        for (c.old.items) |item| if (std.mem.eql(u8, item.vault, vault)) {
             try c.work.append(c.arena, .{ .vault = vault, .id = item.id, .modified = "", .old = item, .state = .failed });
         };
     }
 
     /// True when Proton, the files and the recipients are all as the cache remembers them.
-    fn upToDate(c: *Cycle, vault: config.Vault, listed: proton.Listed, cached: ?cache_file.Item) !bool {
+    fn upToDate(c: *Cycle, vault: []const u8, listed: proton.Listed, cached: ?cache_file.Item) !bool {
         const old = cached orelse return false;
-        if (!std.mem.eql(u8, old.modified, listed.modified)) return false;
+        if (!std.mem.eql(u8, old.modified, listed.modified) or !std.mem.eql(u8, old.vault, vault)) return false;
         for (old.entries) |entry| {
-            if (!inFolder(entry.path, vault.folder)) return false;
             const stamp = try c.store.stamp(entry.path) orelse return false;
             if (!std.meta.eql(stamp, entry.stamp)) return false;
             if ((try c.store.recipients(c.arena, entry.path)).hash != entry.recipients) return false;
@@ -143,10 +158,10 @@ const Cycle = struct {
     }
 
     fn fetchOne(c: *Cycle, work: *Work) !void {
-        const item = try c.client.view(work.vault.share_id, work.id);
+        const item = try c.client.view(work.share_id, work.id);
         const fields = try c.arena.alloc(Wanted, item.fields.len);
         for (fields, item.fields) |*wanted, field| wanted.* = .{
-            .path = try names.entryPath(c.arena, work.vault.folder, item.title, field.section, field.name),
+            .path = try names.entryPath(c.arena, work.vault, item.title, field.section, field.name),
             .value = field.value,
         };
         work.modified = item.modified;
@@ -190,11 +205,12 @@ const Cycle = struct {
                 } else try entries.append(c.arena, entry);
             };
             item.* = .{
-                .share_id = work.vault.share_id,
+                .vault = work.vault,
                 .id = work.id,
                 .modified = if (work.state == .failed) "" else work.modified,
                 .entries = entries.items,
             };
+            report.empty += @intFromBool(item.empty());
         }
         return items;
     }
@@ -247,12 +263,6 @@ const Cycle = struct {
         return false;
     }
 };
-
-fn inFolder(path: []const u8, folder: []const u8) bool {
-    const depth = std.mem.countScalar(u8, path, '/');
-    if (folder.len == 0) return depth == 2;
-    return depth == 3 and std.mem.startsWith(u8, path, folder) and path[folder.len] == '/';
-}
 
 /// Everything in `arena`, including the report, may hold secrets or point into memory that does.
 pub fn run(arena: Allocator, io: Io, settings: config.Settings, options: Options) !Report {
@@ -320,12 +330,4 @@ fn policy(arena: Allocator, settings: config.Settings, self_exe: []const u8) !sa
         .internet = true,
         .calls = .internet,
     };
-}
-
-test inFolder {
-    try std.testing.expect(inFolder("a/b/c.gpg", ""));
-    try std.testing.expect(!inFolder("v/a/b/c.gpg", ""));
-    try std.testing.expect(inFolder("v/a/b/c.gpg", "v"));
-    try std.testing.expect(!inFolder("vv/a/b/c.gpg", "v"));
-    try std.testing.expect(!inFolder("a/b/c.gpg", "a"));
 }

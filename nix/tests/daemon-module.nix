@@ -28,7 +28,7 @@ let
   on = evaluate {
     services.proton-pass-sync = {
       enable = true;
-      vaults = [ { shareId = "share"; } ];
+      vaults = [ "tokens" ];
     };
   };
   command =

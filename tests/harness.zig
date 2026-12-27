@@ -30,7 +30,7 @@ pub const Harness = struct {
         try h.write("store/.gpg-id", "alice\n");
         try h.write("token", fake.token ++ "\n");
         h.settings = .{
-            .vaults = &.{.{ .share_id = "share" }},
+            .vaults = &.{"vault"},
             .pass_cli = try h.path("bin/pass-cli"),
             .gpg = try h.path("bin/gpg"),
             .store = try h.path("store"),
@@ -87,7 +87,8 @@ pub const Harness = struct {
     /// Plays the part of `pass show` for the fake encryption. Null when there is no such entry.
     pub fn show(h: *Harness, entry: []const u8) !?[]const u8 {
         const a = h.arena.allocator();
-        const file = try std.mem.concat(a, u8, &.{ "store/proton/", entry, ".gpg" });
+        // Resolved here, because ".." only works on disk while the folder exists.
+        const file = try std.fs.path.resolve(a, &.{ "store/proton/vault", try std.mem.concat(a, u8, &.{ entry, ".gpg" }) });
         const bytes = h.tmp.dir.readFileAlloc(T.io, file, a, .unlimited) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return null,
             else => return err,
@@ -104,7 +105,7 @@ pub const Harness = struct {
         if (value) |v| try T.expectEqualStrings(v, got orelse return error.EntryMissing) else try T.expectEqual(null, got);
     }
 
-    /// Everything under store/proton except the marker.
+    /// Everything under store/proton except the marker, relative to the folder of the vault.
     pub fn files(h: *Harness) ![]const []const u8 {
         const a = h.arena.allocator();
         var dir = try h.tmp.dir.openDir(T.io, "store/proton", .{ .iterate = true });
@@ -114,7 +115,8 @@ pub const Harness = struct {
         var out: std.ArrayList([]const u8) = .empty;
         while (try walker.next(T.io)) |entry| {
             if (std.mem.eql(u8, entry.path, lib.names.marker_file)) continue;
-            try out.append(a, try a.dupe(u8, entry.path));
+            if (std.mem.eql(u8, entry.path, "vault")) continue;
+            try out.append(a, try a.dupe(u8, std.mem.cutPrefix(u8, entry.path, "vault/") orelse entry.path));
         }
         return out.items;
     }

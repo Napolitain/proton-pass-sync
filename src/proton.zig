@@ -8,6 +8,7 @@ const token_store = @import("token.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+pub const Vault = struct { name: []const u8, share_id: []const u8 };
 pub const Listed = struct { id: []const u8, modified: []const u8 };
 pub const Field = struct { section: []const u8, name: []const u8, value: []const u8 };
 pub const Item = struct { modified: []const u8, title: []const u8, fields: []const Field };
@@ -20,21 +21,36 @@ pub const Client = struct {
     self_exe: []const u8,
     login_tried: bool = false,
 
-    /// Lists active custom items, logging in first if the session does not work.
+    /// Lists the vaults that this login can see.
+    pub fn vaults(client: *Client) ![]const Vault {
+        const json = try client.callLoggedIn(&.{ "vault", "list", "--output", "json" });
+        return decodeVaults(client.arena, try client.parse(.vaults, json));
+    }
+
+    /// Lists active custom items.
     pub fn list(client: *Client, share_id: []const u8) ![]const Listed {
-        const argv = [_][]const u8{ "item", "list", "--share-id", share_id, "--filter-type", "custom", "--filter-state", "active", "--output", "json" };
-        const json = client.call(&argv, null) catch |err| retry: {
-            if (err != error.ChildFailed or client.login_tried) return err;
-            client.login_tried = true;
-            try client.login();
-            break :retry try client.call(&argv, null);
-        };
+        const json = try client.callLoggedIn(&.{ "item", "list", try client.option("--share-id=", share_id), "--filter-type", "custom", "--filter-state", "active", "--output", "json" });
         return decodeList(client.arena, try client.parse(.list, json), share_id);
     }
 
     pub fn view(client: *Client, share_id: []const u8, id: []const u8) !Item {
-        const json = try client.call(&.{ "item", "view", "--share-id", share_id, "--item-id", id, "--output", "json" }, null);
+        const json = try client.call(&.{ "item", "view", try client.option("--share-id=", share_id), try client.option("--item-id=", id), "--output", "json" }, null);
         return decodeItem(client.arena, try client.parse(.item, json), share_id, id);
+    }
+
+    /// Name and value in one argument, because an ID may start with a dash.
+    fn option(client: *Client, name: []const u8, value: []const u8) ![]const u8 {
+        return std.mem.concat(client.arena, u8, &.{ name, value });
+    }
+
+    /// Logs in and tries again, once, if the session does not work.
+    fn callLoggedIn(client: *Client, args: []const []const u8) ![]const u8 {
+        return client.call(args, null) catch |err| {
+            if (err != error.ChildFailed or client.login_tried) return err;
+            client.login_tried = true;
+            try client.login();
+            return client.call(args, null);
+        };
     }
 
     fn login(client: *Client) !void {
@@ -79,6 +95,17 @@ fn active(state: []const u8) bool {
     return std.ascii.eqlIgnoreCase(state, "active");
 }
 
+fn decodeVaults(arena: Allocator, strings: []const []const u8) ![]const Vault {
+    if (strings.len % parser.vault_width != 0) return error.UnexpectedProtonData;
+    const found = try arena.alloc(Vault, strings.len / parser.vault_width);
+    for (found, 0..) |*vault, i| {
+        const name, const share_id = strings[i * parser.vault_width ..][0..parser.vault_width].*;
+        if (share_id.len == 0) return error.UnexpectedProtonData;
+        vault.* = .{ .name = name, .share_id = share_id };
+    }
+    return found;
+}
+
 /// One unexpected record rejects the whole listing: a listing we do not understand must not cause deletions.
 fn decodeList(arena: Allocator, strings: []const []const u8, share_id: []const u8) ![]const Listed {
     if (strings.len % parser.list_width != 0) return error.UnexpectedProtonData;
@@ -86,7 +113,7 @@ fn decodeList(arena: Allocator, strings: []const []const u8, share_id: []const u
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (items, 0..) |*item, i| {
         const id, const share, const state, const modified, const kind = strings[i * parser.list_width ..][0..parser.list_width].*;
-        if (id.len == 0 or id[0] == '-' or modified.len == 0) return error.UnexpectedProtonData;
+        if (id.len == 0 or modified.len == 0) return error.UnexpectedProtonData;
         if (!eql(share, share_id) or !active(state) or !eql(kind, "custom")) return error.UnexpectedProtonData;
         if ((try seen.getOrPut(arena, id)).found_existing) return error.UnexpectedProtonData;
         item.* = .{ .id = id, .modified = modified };
@@ -110,6 +137,16 @@ fn decodeItem(arena: Allocator, strings: []const []const u8, share_id: []const u
     return .{ .modified = modified, .title = title, .fields = fields };
 }
 
+test decodeVaults {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualDeep(&[_]Vault{.{ .name = "v", .share_id = "-s" }}, try decodeVaults(a, &.{ "v", "-s" }));
+    for ([_][]const []const u8{ &.{"v"}, &.{ "v", "" } }) |strings| {
+        try std.testing.expectError(error.UnexpectedProtonData, decodeVaults(a, strings));
+    }
+}
+
 test decodeList {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -120,7 +157,6 @@ test decodeList {
     const bad = [_][]const []const u8{
         good[0..4],
         &.{ "", "s", "Active", "t", "custom" },
-        &.{ "--id", "s", "Active", "t", "custom" },
         &.{ "i", "other", "Active", "t", "custom" },
         &.{ "i", "s", "Trashed", "t", "custom" },
         &.{ "i", "s", "Active", "", "custom" },

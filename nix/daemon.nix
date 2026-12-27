@@ -13,13 +13,9 @@ let
   home = config.home.homeDirectory;
 
   settings = {
-    vaults = map (vault: {
-      share_id = vault.shareId;
-      inherit (vault) folder;
-    }) cfg.vaults;
     pass_cli = lib.getExe' cfg.passCliPackage "pass-cli";
     gpg = lib.getExe' cfg.gpgPackage "gpg";
-    inherit (cfg) store folder;
+    inherit (cfg) vaults store folder;
     state_dir = "${config.xdg.stateHome}/proton-pass-sync";
     interval_seconds = cfg.interval;
   };
@@ -54,22 +50,9 @@ in
       description = "Package with bin/gpg.";
     };
     vaults = mkOption {
-      type = types.nonEmptyListOf (
-        types.submodule {
-          options = {
-            shareId = mkOption {
-              type = types.str;
-              description = "Share ID of the vault. This is not a secret, but it ends up in the Nix store.";
-            };
-            folder = mkOption {
-              type = types.str;
-              default = "";
-              description = "Optional subfolder for this vault.";
-            };
-          };
-        }
-      );
-      description = "The vaults to mirror.";
+      type = types.nonEmptyListOf types.str;
+      example = [ "tokens" ];
+      description = "Names of the vaults to mirror, exactly as in Proton Pass. Each gets a folder with its name.";
     };
     store = mkOption {
       type = types.str;

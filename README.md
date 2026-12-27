@@ -11,6 +11,9 @@ Rust version.
 - Entries deleted in Proton are deleted locally. If a vault suddenly lists nothing, or more
   than half of the entries vanish, they are kept until `sync --allow-deletions`.
 - An item that cannot be mirrored is skipped and reported by its ID; the others continue.
+- Text and hidden fields of custom items become `proton/<vault>/<item>/<field>`, or
+  `proton/<vault>/<item>/<section>/<field>` when they are in a section. Everything else is left out:
+  other kinds of items, notes, one-time codes, dates and empty fields.
 
 ```sh
 zig build test                 # real gpg and pass are tested too when they are on PATH
@@ -25,13 +28,16 @@ The configuration is `~/.config/proton-pass-sync/config.json`. It never contains
 
 ```json
 {
-    "vaults": [{ "share_id": "SHARE_ID" }],
+    "vaults": ["tokens"],
     "pass_cli": "/absolute/path/to/pass-cli",
     "gpg": "/absolute/path/to/gpg"
 }
 ```
 
-Optional keys: `token_file`, `store`, `folder`, `state_dir`, `interval_seconds`, and `folder` per vault.
+`vaults` holds the names of the vaults, exactly as in Proton Pass. After renaming a vault there, change it
+here too. Until then nothing is synced or deleted. The token must have access to these vaults.
+
+Optional keys: `token_file`, `store`, `folder`, `state_dir`, and `interval_seconds`.
 When `token_file` is not set, the token comes from the systemd credential `proton-token` on
 Linux and from the Keychain on macOS.
 
@@ -68,7 +74,7 @@ comes from nixpkgs and gets its own session, separate from yours.
   imports = [ inputs.proton-pass-sync.homeManagerModules.daemon ];
   services.proton-pass-sync = {
     enable = true;
-    vaults = [ { shareId = "SHARE_ID"; } ]; # metadata, not a secret
+    vaults = [ "tokens" ];
   };
 }
 ```

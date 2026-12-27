@@ -31,9 +31,9 @@ test "first sync logs in, mirrors fields and keeps files private" {
     try h.expect("svc/prod/url", "https://example.invalid");
     try h.expect("svc/staging/token", "vs");
     try T.expectEqual(3, try h.entryCount()); // no TOTP
-    const stat = try h.tmp.dir.statFile(T.io, "store/proton/svc/prod/token.gpg", .{});
+    const stat = try h.tmp.dir.statFile(T.io, "store/proton/vault/svc/prod/token.gpg", .{});
     try T.expectEqual(0o600, stat.permissions.toMode() & 0o777);
-    for ([_][]const u8{ "store/proton/svc", "state", "state/session" }) |dir| {
+    for ([_][]const u8{ "store/proton/vault/svc", "state", "state/session" }) |dir| {
         try T.expectEqual(0o700, (try h.tmp.dir.statFile(T.io, dir, .{})).permissions.toMode() & 0o777);
     }
 }
@@ -52,6 +52,64 @@ test "an unchanged vault is only listed" {
     try h.expect("b/prod/token", "new");
 }
 
+test "regression: fields outside any section are mirrored" {
+    var h: Harness = undefined;
+    try start(&h, &.{.{ .id = "1", .title = "svc", .fields = &.{
+        .{ .section = "", .value = "direct" },
+        .{ .value = "in a section" },
+    } }});
+    defer h.deinit();
+    try h.expect("svc/token", "direct");
+    try h.expect("svc/prod/token", "in a section");
+    try T.expectEqual(2, try h.entryCount());
+}
+
+test "an item with nothing to mirror is counted, not skipped" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.set(.{ .items = &.{ three[0], .{ .id = "2", .title = "empty" } } });
+    for (0..2) |_| try T.expectEqual(1, (try h.syncOk()).empty);
+}
+
+test "a renamed vault: nothing is deleted, and the new name moves everything" {
+    var h: Harness = undefined;
+    try start(&h, &three);
+    defer h.deinit();
+    try h.set(.{ .items = &three, .vaults = &.{.{ .name = "new", .share_id = "share" }} });
+    try T.expectEqual(error.VaultNotVisible, (try h.syncWith(T.io, true)).problems[0].reason);
+    try T.expectEqual(3, try h.entryCount());
+    h.settings.vaults = &.{"new"};
+    try T.expectEqual(3, (try h.syncOk()).deleted);
+    try h.expect("../new/a/prod/token", "va");
+    try h.expect("a/prod/token", null);
+    try T.expectEqual(3, try h.entryCount());
+}
+
+test "two vaults with the same name are not guessed between" {
+    var h: Harness = undefined;
+    try start(&h, &three);
+    defer h.deinit();
+    try h.set(.{ .items = &three, .vaults = &.{ .{ .name = "vault", .share_id = "small" }, .{ .name = "vault", .share_id = "share" } } });
+    try T.expectEqual(error.AmbiguousVault, (try h.syncWith(T.io, true)).problems[0].reason);
+    try T.expectEqual(3, try h.entryCount());
+}
+
+test "a new token may know the vault under another share ID" {
+    var h: Harness = undefined;
+    try start(&h, &three);
+    defer h.deinit();
+    var items = three;
+    for (&items) |*it| it.share_id = "-new";
+    try h.set(.{ .items = &items, .vaults = &.{.{ .name = "vault", .share_id = "-new" }} });
+    try T.expectEqual(0, (try h.syncOk()).written);
+    items[0] = changed("1", "a", "new value");
+    items[0].share_id = "-new";
+    try h.set(.{ .items = &items, .vaults = &.{.{ .name = "vault", .share_id = "-new" }} });
+    try T.expectEqual(1, (try h.syncOk()).written);
+    try h.expect("a/prod/token", "new value");
+}
+
 // The three ways the previous design got stuck.
 
 test "regression: deleting the local copy of an entry that left Proton" {
@@ -59,7 +117,7 @@ test "regression: deleting the local copy of an entry that left Proton" {
     try start(&h, &three);
     defer h.deinit();
     try h.set(.{ .items = three[0..2] });
-    try h.tmp.dir.deleteFile(T.io, "store/proton/c/prod/token.gpg");
+    try h.tmp.dir.deleteFile(T.io, "store/proton/vault/c/prod/token.gpg");
     _ = try h.syncOk();
     try h.set(.{ .items = &.{ three[0], three[1], item("4", "d", "vd") } });
     _ = try h.syncOk();
@@ -81,7 +139,7 @@ test "regression: a local edit is overwritten and does not block other items" {
     var h: Harness = undefined;
     try start(&h, three[0..1]);
     defer h.deinit();
-    try h.write("store/proton/a/prod/token.gpg", "local edit");
+    try h.write("store/proton/vault/a/prod/token.gpg", "local edit");
     try h.set(.{ .items = &three });
     _ = try h.syncOk();
     try h.expect("a/prod/token", "va");
@@ -164,24 +222,24 @@ test "one emptied vault among several is noticed" {
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();
-    h.settings.vaults = &.{ .{ .share_id = "share" }, .{ .share_id = "small", .folder = "small" } };
-    var other = item("9", "a", "other vault");
+    h.settings.vaults = &.{ "vault", "small" };
+    var other = item("-9", "a", "other vault");
     other.share_id = "small";
     try h.set(.{ .items = &(three ++ .{other}) });
     _ = try h.syncOk();
-    try h.expect("small/a/prod/token", "other vault");
+    try h.expect("../small/a/prod/token", "other vault");
     try h.expect("a/prod/token", "va");
     try h.set(.{ .items = &three });
     try T.expectEqual(1, (try h.sync()).deletions_blocked);
-    try h.expect("small/a/prod/token", "other vault");
+    try h.expect("../small/a/prod/token", "other vault");
 }
 
 test "one unreachable vault: nothing is deleted, and there is only one login attempt" {
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();
-    h.settings.vaults = &.{ .{ .share_id = "share" }, .{ .share_id = "small", .folder = "small" } };
-    var other = item("9", "a", "other vault");
+    h.settings.vaults = &.{ "vault", "small" };
+    var other = item("-9", "a", "other vault");
     other.share_id = "small";
     try h.set(.{ .items = &(three ++ .{other}) });
     _ = try h.syncOk();
@@ -189,7 +247,7 @@ test "one unreachable vault: nothing is deleted, and there is only one login att
     try h.tmp.dir.deleteFile(T.io, "state/cache.json");
     try h.set(.{ .items = &three, .broken_share = "small" });
     try T.expectEqual(1, (try h.sync()).problems.len);
-    try h.expect("small/a/prod/token", "other vault");
+    try h.expect("../small/a/prod/token", "other vault");
 
     try h.tmp.dir.deleteFile(T.io, "state/session/session");
     try h.write("token", "wrong");
@@ -282,9 +340,9 @@ test "a new recipient re-encrypts, using the closest .gpg-id" {
     var h: Harness = undefined;
     try start(&h, three[0..2]);
     defer h.deinit();
-    try h.write("store/proton/a/.gpg-id", "bob # work\ncarol\n");
+    try h.write("store/proton/vault/a/.gpg-id", "bob # work\ncarol\n");
     try T.expectEqual(1, (try h.syncOk()).written);
-    const bytes = try h.tmp.dir.readFileAlloc(T.io, "store/proton/a/prod/token.gpg", h.arena.allocator(), .unlimited);
+    const bytes = try h.tmp.dir.readFileAlloc(T.io, "store/proton/vault/a/prod/token.gpg", h.arena.allocator(), .unlimited);
     try T.expect(std.mem.indexOf(u8, bytes, " bob carol\n") != null);
     try h.write("store/.gpg-id", "dave\n");
     try T.expectEqual(1, (try h.syncOk()).written);
@@ -325,8 +383,8 @@ test "symbolic links inside the mirror are removed, not followed" {
     defer h.deinit();
     try h.tmp.dir.createDirPath(T.io, "elsewhere/prod");
     try h.write("elsewhere/prod/token.gpg", "outside");
-    try h.tmp.dir.deleteTree(T.io, "store/proton/a");
-    try h.tmp.dir.symLink(T.io, "../../elsewhere", "store/proton/a", .{});
+    try h.tmp.dir.deleteTree(T.io, "store/proton/vault/a");
+    try h.tmp.dir.symLink(T.io, "../../../elsewhere", "store/proton/vault/a", .{});
     _ = try h.sync();
     _ = try h.syncOk();
     try h.expect("a/prod/token", "va");
@@ -361,7 +419,7 @@ test "the program itself: exit codes, messages and no secrets" {
     defer h.deinit();
     const a = h.arena.allocator();
     try h.write("config.json", try std.fmt.allocPrint(a,
-        \\{{"vaults":[{{"share_id":"share"}}],"pass_cli":"{s}","gpg":"{s}","store":"{s}","state_dir":"{s}","token_file":"{s}"}}
+        \\{{"vaults":["vault"],"pass_cli":"{s}","gpg":"{s}","store":"{s}","state_dir":"{s}","token_file":"{s}"}}
     , .{ h.settings.pass_cli, h.settings.gpg, h.settings.store, h.settings.state_dir, h.settings.token_file.? }));
     const Run = struct {
         fn program(harn: *Harness, args: []const []const u8, code: u8, message: []const u8) !void {

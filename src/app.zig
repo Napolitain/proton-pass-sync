@@ -159,6 +159,7 @@ fn describe(report: sync.Report, log: *Io.Writer) !void {
             .{report.deletions_blocked},
         );
     }
+    if (report.empty > 0) try log.print("nothing to mirror in {d} items: they have no text or hidden fields\n", .{report.empty});
     try log.print("items: {d}, written: {d}, deleted: {d}, skipped: {d}\n", .{ report.items, report.written, report.deleted, report.problems.len });
 }
 
@@ -182,10 +183,14 @@ fn describeStatus(cache: cache_file.Cache, now: i64, log: *Io.Writer) !u8 {
         return 1;
     };
     var entries: usize = 0;
-    for (cache.items) |item| entries += item.entries.len;
+    var empty: usize = 0;
+    for (cache.items) |item| {
+        entries += item.entries.len;
+        empty += @intFromBool(item.empty());
+    }
     const age = @max(0, now - last);
-    try log.print("last sync: {d} minutes ago, items: {d}, entries: {d}, skipped: {d}, deletions waiting: {d}\n", .{
-        @divFloor(age, 60), cache.items.len, entries, cache.skipped, cache.deletions_blocked,
+    try log.print("last sync: {d} minutes ago, items: {d}, empty: {d}, entries: {d}, skipped: {d}, deletions waiting: {d}\n", .{
+        @divFloor(age, 60), cache.items.len, empty, entries, cache.skipped, cache.deletions_blocked,
     });
     return @intFromBool(age > stale_after or cache.skipped > 0 or cache.deletions_blocked > 0);
 }
@@ -232,6 +237,7 @@ fn hideMemory() void {
 
 fn explain(err: anyerror) []const u8 {
     return switch (err) {
+        error.AmbiguousVault => "the Proton token sees several vaults with this name",
         error.AlreadyRunning => "another sync is running",
         error.ChildFailed => "pass-cli failed; Proton may be unreachable",
         error.ChildTimedOut => "a helper program took too long",
@@ -253,6 +259,7 @@ fn explain(err: anyerror) []const u8 {
         error.TokenUnreadable => "the token is missing, empty or damaged",
         error.UnexpectedProtonData => "pass-cli returned data in an unknown format",
         error.UnknownConfigKey => "the configuration has an unknown key",
+        error.VaultNotVisible => "the Proton token sees no vault with this name",
         else => @errorName(err),
     };
 }

@@ -3,15 +3,10 @@ const std = @import("std");
 const names = @import("names.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Vault = struct {
-    share_id: []const u8,
-    /// Optional subfolder, useful when mirroring several vaults.
-    folder: []const u8 = "",
-};
-
 /// The file as written by the user.
 const File = struct {
-    vaults: []const Vault,
+    /// Names of vaults. Each is also the name of its folder in the mirror.
+    vaults: []const []const u8,
     pass_cli: []const u8,
     gpg: []const u8,
     store: ?[]const u8 = null,
@@ -30,7 +25,7 @@ pub const Environment = struct {
 };
 
 pub const Settings = struct {
-    vaults: []const Vault,
+    vaults: []const []const u8,
     pass_cli: []const u8,
     gpg: []const u8,
     store: []const u8,
@@ -81,10 +76,9 @@ fn validate(settings: Settings) !void {
     if (settings.interval_seconds < 60) return error.IntervalTooShort;
     if (settings.vaults.len == 0) return error.NoVaults;
     for (settings.vaults, 0..) |vault, i| {
-        // A leading dash could be taken for an option by pass-cli.
-        if (vault.share_id.len == 0 or vault.share_id[0] == '-') return error.InvalidShareId;
-        if (vault.folder.len != 0) names.check(vault.folder) catch return error.InvalidFolder;
-        for (settings.vaults[0..i]) |other| if (std.mem.eql(u8, other.share_id, vault.share_id)) return error.DuplicateVault;
+        names.check(vault) catch return error.InvalidVaultName;
+        // Folders that differ only by case are one folder on macOS.
+        for (settings.vaults[0..i]) |other| if (std.ascii.eqlIgnoreCase(other, vault)) return error.DuplicateVault;
     }
 }
 
@@ -94,11 +88,12 @@ test "defaults" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const json =
-        \\{"vaults":[{"share_id":"s"}],"pass_cli":"/bin/pass-cli","gpg":"/bin/gpg"}
+        \\{"vaults":["s"],"pass_cli":"/bin/pass-cli","gpg":"/bin/gpg"}
     ;
     const s = try parse(arena.allocator(), json, test_env);
     try std.testing.expectEqualStrings("/home/fake/.password-store", s.store);
     try std.testing.expectEqualStrings("proton", s.folder);
+    try std.testing.expectEqualStrings("s", s.vaults[0]);
     try std.testing.expectEqualStrings("/home/fake/.local/state/proton-pass-sync", s.state_dir);
     try std.testing.expectEqualStrings("/home/fake/.gnupg", s.gnupg_home);
     try std.testing.expectEqual(null, s.token_file);
@@ -116,13 +111,12 @@ test "rejects unsafe or unknown settings" {
         .{ error.MissingConfigKey, "{}" },
         .{ error.UnknownConfigKey, "{\"token\":\"x\"}" },
         .{ error.NoVaults, "{\"vaults\":[],\"pass_cli\":\"/p\",\"gpg\":\"/g\"}" },
-        .{ error.PathMustBeAbsolute, "{\"vaults\":[{\"share_id\":\"s\"}],\"pass_cli\":\"pass-cli\",\"gpg\":\"/g\"}" },
-        .{ error.PathMustBeAbsolute, "{\"vaults\":[{\"share_id\":\"s\"}],\"pass_cli\":\"/p\",\"gpg\":\"/g\",\"token_file\":\"t\"}" },
-        .{ error.InvalidFolder, "{\"vaults\":[{\"share_id\":\"s\"}],\"pass_cli\":\"/p\",\"gpg\":\"/g\",\"folder\":\"..\"}" },
-        .{ error.InvalidFolder, "{\"vaults\":[{\"share_id\":\"s\",\"folder\":\"a/b\"}],\"pass_cli\":\"/p\",\"gpg\":\"/g\"}" },
-        .{ error.InvalidShareId, "{\"vaults\":[{\"share_id\":\"--x\"}],\"pass_cli\":\"/p\",\"gpg\":\"/g\"}" },
-        .{ error.DuplicateVault, "{\"vaults\":[{\"share_id\":\"s\"},{\"share_id\":\"s\"}],\"pass_cli\":\"/p\",\"gpg\":\"/g\"}" },
-        .{ error.IntervalTooShort, "{\"vaults\":[{\"share_id\":\"s\"}],\"pass_cli\":\"/p\",\"gpg\":\"/g\",\"interval_seconds\":59}" },
+        .{ error.PathMustBeAbsolute, "{\"vaults\":[\"s\"],\"pass_cli\":\"pass-cli\",\"gpg\":\"/g\"}" },
+        .{ error.PathMustBeAbsolute, "{\"vaults\":[\"s\"],\"pass_cli\":\"/p\",\"gpg\":\"/g\",\"token_file\":\"t\"}" },
+        .{ error.InvalidFolder, "{\"vaults\":[\"s\"],\"pass_cli\":\"/p\",\"gpg\":\"/g\",\"folder\":\"..\"}" },
+        .{ error.InvalidVaultName, "{\"vaults\":[\"a/b\"],\"pass_cli\":\"/p\",\"gpg\":\"/g\"}" },
+        .{ error.DuplicateVault, "{\"vaults\":[\"s\",\"S\"],\"pass_cli\":\"/p\",\"gpg\":\"/g\"}" },
+        .{ error.IntervalTooShort, "{\"vaults\":[\"s\"],\"pass_cli\":\"/p\",\"gpg\":\"/g\",\"interval_seconds\":59}" },
     };
     for (cases) |case| try std.testing.expectError(case[0], parse(arena.allocator(), case[1], test_env));
 }
