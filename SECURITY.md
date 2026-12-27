@@ -69,7 +69,7 @@ the confinement starts, so that GnuPG can do its own housekeeping.
   swap and hibernation are not covered.
 - Values go to `gpg` through a pipe, never as an argument or a plaintext file.
   Encryption uses the public keys named in `.gpg-id`.
-- Logs name vaults and items by ID, never by title or value. Error output of
+- Logs show vault names and item IDs, never item titles or values. Error output of
   the helpers is discarded.
 - Item titles, section names and field names are not secret here: they are file
   names in the pass store and are also listed in the local state directory.

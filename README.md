@@ -1,10 +1,9 @@
 # proton-pass-sync
 
-## Zig rewrite (in progress)
-
-A rewrite as a small daemon lives beside the Rust code until it can replace it. It has no
-third-party packages and is a static binary on Linux. The rest of this README describes the
-Rust version.
+A small daemon that mirrors Proton Pass vaults into a folder of your GNU pass store, so that they
+stay readable without Proton or a network. It only copies in that direction. It is written in Zig
+without third-party packages, and is a static binary on Linux. An earlier Rust version is in the tag
+`v0.1.0`.
 
 - The daemon owns one folder of the pass store (`proton/` by default) and makes it match
   Proton. Local changes there are overwritten. Nothing else in the store is touched.
@@ -41,7 +40,7 @@ Optional keys: `token_file`, `store`, `folder`, `state_dir`, and `interval_secon
 When `token_file` is not set, the token comes from the systemd credential `proton-token` on
 Linux and from the Keychain on macOS.
 
-### Sandbox
+## Sandbox
 
 Each part gets only what it needs, enforced by the kernel: Landlock and seccomp on Linux,
 Seatbelt on macOS.
@@ -64,7 +63,7 @@ unconfined there. It never interprets Proton's raw answers. `gpg` may also write
 certificates. The Keychain is out of reach for all helpers. Started inside another sandbox,
 nothing can be added, and `status` says so.
 
-### Installing with Home Manager
+## Installing with Home Manager
 
 The module installs a systemd user service on Linux and a launchd agent on macOS. `pass-cli`
 comes from nixpkgs and gets its own session, separate from yours.
@@ -94,7 +93,8 @@ decrypt it.
 
 Logs: `journalctl --user -u proton-pass-sync`, or `~/Library/Logs/proton-pass-sync.log`.
 
-Not done yet: a trial with a real Proton account.
+It has mirrored a real vault on NixOS. Not tried with a real account yet: renewing an expired session,
+and macOS.
 
 ## Development
 
