@@ -1,14 +1,13 @@
 # Security policy
 
-`proton-pass-sync` handles plaintext secrets briefly while copying them from an
-authenticated Proton Pass CLI session into GPG-encrypted GNU pass entries. A
-bug can therefore have a larger impact than it would in an ordinary CLI.
+`proton-pass-sync` is a daemon that handles plaintext secrets briefly while it
+copies them from Proton Pass into GPG-encrypted GNU pass entries. A bug can
+therefore have a larger impact than it would in an ordinary program.
 
 ## Supported versions
 
-Until the first stable release, only the latest tagged `0.1.x` release is
-supported. Security fixes are not promised for older tags or arbitrary
-development commits.
+Only the latest commit on `main` is supported. Older commits and tags,
+including `v0.1.0`, receive no security fixes.
 
 ## Reporting a vulnerability
 
@@ -21,54 +20,76 @@ Use GitHub's private vulnerability reporting for this repository:
 
 1. Open the repository's **Security** tab.
 2. Choose **Advisories** and **Report a vulnerability**.
-3. Describe the affected version, operating system, and minimal reproduction
+3. Describe the affected commit, operating system, and minimal reproduction
    using disposable fake data.
 
 You should receive an acknowledgement within seven days. We will validate the
-report, agree on disclosure timing, and publish a security advisory and fixed
-release when appropriate. If private vulnerability reporting is unavailable,
+report, agree on disclosure timing, and publish a security advisory and a
+fix when appropriate. If private vulnerability reporting is unavailable,
 open a public issue containing only a request for a private contact channel.
 
 ## Security boundaries
 
-The optional NixOS system module introduces a separate UID boundary. PID 1
-loads a root-owned, system-scoped encrypted PAT into a DynamicUser producer.
-The authentication wrapper passes it only to the login child, then the sync
-engine runs against an isolated session and public-key-only private mirror.
-All executable paths, configuration, and GPG recipient material are controlled
-by the administrator. The producer never reads the desktop home. Its complete
-ciphertext snapshot is the only data transferred to the desktop delivery unit,
-which has neither credentials nor network access.
+### Token
 
-This protects the master token from unprivileged desktop processes, not root,
-Nix trusted users, compromised provisioning, or processes using already-granted
-administrative authorization. Downstream entries intentionally delivered to
-GNU pass remain available to processes that can use the recipient's GPG agent.
-The PAT should therefore be scoped to the minimum viewer vault regardless.
-Systemd credential memory protection does not cover every later copy made by
-the CLI: no core dumps are allowed, but this is not a general guarantee against
-swap, hibernation, or physical attacks. TPM boot-state binding is a separate
-policy; the provisioning helper does not change boot configuration.
+- `proton-pass-sync set-token` reads the token from standard input and does not
+  show it on a terminal. On Linux it is encrypted with `systemd-creds --user`
+  into `token.cred`, for this user on this machine. On macOS it goes into the
+  Keychain.
+- The configuration file never contains the token. If you set `token_file`
+  yourself, you are responsible for protecting that file.
+- The token is read only when a login is needed, and only `pass-cli login`
+  receives it, in its environment and never as an argument. `pass-cli` then
+  keeps its own session in the state directory, separate from yours.
+- This protects the token at rest, not from your own account: on Linux, other
+  unconfined programs of the same user can ask systemd to decrypt it.
 
-The following describe the existing synchronizer and Home Manager mode:
+### Sandbox
 
-- The tool reuses an existing `pass-cli` session. It does not create, accept,
-  persist, renew, or print a Proton personal access token.
-- Proton Pass is authoritative. The GNU pass store is an encrypted offline
-  mirror, not a second source of truth.
-- Only active custom-item text and hidden fields are in scope for `0.1.x`.
-- The tool intentionally refuses Git-backed GNU pass stores. Automatic Git
-  commits are outside its transaction boundary and can leak metadata.
-- Unexpected remote removals, local modifications, and unmanaged destination
-  paths are fail-safe conditions. Remote absence never silently deletes local
-  ciphertext.
-- Secret values must not appear in diagnostics, scheduled-service logs,
-  manifests, journals, command arguments, or temporary plaintext files.
+Helpers run confined, by Landlock and seccomp on Linux and by Seatbelt on macOS:
+
+- The parser of Proton's answers can open no files and has no network.
+- `pass-cli` can write only to its session folder and connect only to HTTPS and
+  DNS ports. It cannot read the pass store, the stored token or the GPG home.
+- `gpg` can read its home and has no network, apart from GnuPG's own local
+  sockets. On macOS it may also write its `trustdb.gpg`.
+- On Linux the sync process is confined too: it can write only to the mirror
+  folder and its state directory. On macOS it runs unconfined.
+
+The sandbox is best effort. Protections that the kernel lacks are left out and
+the sync still runs, for example without port restrictions before Landlock ABI
+4. `status` and the log show what is active. One `gpg --list-keys` runs before
+the confinement starts, so that GnuPG can do its own housekeeping.
+
+### Secrets in memory and on disk
+
+- Each sync is a separate process. It wipes the memory that held secrets before
+  releasing it, and disables core dumps. On Linux it also stops unprivileged
+  programs of the same user from reading its memory. The helpers' own memory,
+  swap and hibernation are not covered.
+- Values go to `gpg` through a pipe, never as an argument or a plaintext file.
+  Encryption uses the public keys named in `.gpg-id`.
+- Logs name vaults and items by ID, never by title or value. Error output of
+  the helpers is discarded.
+- Item titles, section names and field names are not secret here: they are file
+  names in the pass store and are also listed in the local state directory.
+
+### Mirror
+
+- Proton Pass is authoritative. The daemon owns one folder of the pass store:
+  local changes there are overwritten and entries deleted in Proton are deleted.
+  It does not write to the rest of the store, and it refuses a non-empty folder
+  that it did not create.
+- If a vault suddenly lists nothing, or more than half of the entries vanish,
+  they are kept until `sync --allow-deletions`. Nothing is deleted while a vault
+  cannot be listed.
+
+None of this protects against root, a compromised `pass-cli` misusing the vault
+access it was given, or programs that can already use your GPG key.
 
 ## Safer operation
 
 Use a dedicated, expiring Proton Pass personal access token with viewer access
-to only the vault being mirrored. Protect the local account, GPG private key,
-Proton session directory, GNU pass store, and sync state directory with the
-same care as the source vault. Review `proton-pass-sync sync --dry-run` before
-the first write and use disposable credentials when testing.
+to only the vaults being mirrored. Protect the local account, GPG private key
+and state directory with the same care as the source vault. Try it first with a
+disposable vault and fake values.

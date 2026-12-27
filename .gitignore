@@ -1,4 +1,3 @@
-/target/
 /result
 /result-*
 /.direnv/
@@ -16,7 +15,6 @@
 /.proton-pass-sync/
 /.password-store/
 /.gnupg/
-proton-pass-sync.local.toml
 
 # Zig build output
 /.zig-cache/
